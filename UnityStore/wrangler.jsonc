@@ -1,0 +1,1 @@
+{"name":"unitystore-118","main":"worker.mjs","compatibility_date":"2026-01-15","workers_dev":true,"observability":{"enabled":false},"durable_objects":{"bindings":[{"name":"DB","class_name":"Store"}]},"migrations":[{"tag":"v1","new_sqlite_classes":["Store"]}],"ratelimits":[{"name":"LIMIT","namespace_id":"11803","simple":{"limit":30,"period":60}}]}
