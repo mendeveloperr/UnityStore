@@ -13,7 +13,7 @@ jobs:
           set -e
           app=Payload/UnityStore.app
           mkdir -p "$app"
-          brew install xcodegen
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.zip -o gen.zip && unzip -q gen.zip && export PATH="$PWD/xcodegen/bin:$PATH"
           git clone -q https://github.com/khcrysalis/Zsign-Package Zsign
           git -C Zsign checkout c4ba9da4283031c07efa03bce42c4b8602d22e73
           cat > project.yml <<'EOF'
