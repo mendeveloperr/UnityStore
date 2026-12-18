@@ -35,6 +35,7 @@ struct StoreError: LocalizedError {
  @Published var displayName=""
  @Published var username=""
  @Published var photo:UIImage?
+ @Published var photoHint=""
  private var profileDate=Date.distantPast
  func profile(force:Bool=false)async{
   guard !uid.isEmpty,force || Date().timeIntervalSince(profileDate)>300 else{return}
@@ -46,9 +47,9 @@ struct StoreError: LocalizedError {
    displayName=d["name"] as? String ?? displayName
    username=d["username"] as? String ?? username
    if let raw=d["photo"] as? String,let data=Data(base64Encoded:raw),let image=UIImage(data:data){
-    photo=image;profileDate=Date();return
+    photoHint="";photo=image;profileDate=Date();return
    }
-   if attempt==1{photo=nil;profileDate=Date()}
+   if attempt==1{photoHint="Telegram не передал фото. Можно отправить фото боту с подписью /avatar и нажать «Обновить профиль».";profileDate=Date()}
   }
  }
  @Published var error=""
@@ -105,7 +106,7 @@ struct StoreError: LocalizedError {
  func account(_ login:Bool)async throws{
   let d=try await call(login ? "login":"me",["code":code.trimmingCharacters(in:.whitespacesAndNewlines)])
   if let t=d["token"] as? String{Session.save(t)}
-  if uid != d["uid"] as? String{photo=nil;displayName="";username="";profileDate = .distantPast}
+  if uid != d["uid"] as? String{photoHint="";photo=nil;displayName="";username="";profileDate = .distantPast}
   code="";uid=d["uid"] as? String ?? "";admin=d["admin"] as? Bool == true
   Task{await profile(force:login)}
  }
@@ -227,7 +228,6 @@ struct Home:View{
     ProductIcon(size:34);Text("UnityTok")
    }else if settings{Text("Настройки")}
    else{
-    Image("logo").resizable().frame(width:36,height:36).clipShape(RoundedRectangle(cornerRadius:11))
     Text("UnityStore").lineLimit(1).minimumScaleFactor(0.66)
    }
    Spacer()
@@ -240,9 +240,8 @@ struct Home:View{
    }
   }.roundType(26,.heavy)
  }
- var avatar:some View{Image("mentaldev").resizable().scaledToFill().frame(width:32,height:32).clipShape(Circle())}
  func icon(_ n:CGFloat)->some View{ProductIcon(size:n)}
- var author:some View{HStack(spacing:7){avatar;Text("mentaldev").roundType(16,.bold).foregroundStyle(LinearGradient(colors:[graphite,Color(white:0.58)],startPoint:.leading,endPoint:.trailing))}}
+ var author:some View{HStack(spacing:0){Text("mentaldev").roundType(16,.bold).foregroundStyle(LinearGradient(colors:[graphite,Color(white:0.58)],startPoint:.leading,endPoint:.trailing))}}
  @ViewBuilder var catalog:some View{
   if search{TextField("Название или автор",text:$query).textFieldStyle(.roundedBorder)}
   if query.isEmpty || "UnityTok mentaldev TikTok".localizedCaseInsensitiveContains(query){
@@ -288,9 +287,7 @@ struct Home:View{
   DisclosureGroup(isExpanded:$expanded){
    VStack(alignment:.leading,spacing:9){
     Text("UnityTok "+version)
-    if version=="1.1.7"{
-     Text("• Сетка и список в настройках\n• Отдельный акцент для каждой темы\n• Ускорение видео до 5×\n• Поиск следующей части ролика")
-    }
+    VersionNotes(version:version)
     Link("История версий",destination:URL(string:repo+"/blob/main/CHANGELOG.md")!)
    }.roundType(15,.medium).foregroundColor(muted).frame(maxWidth:.infinity,alignment:.leading).padding(.top,6)
   }label:{Text("Что нового").roundType(19)}.card()
@@ -328,6 +325,7 @@ struct Home:View{
    if account{
     Divider()
     if m.uid.isEmpty{loginBox}else{
+     if !m.photoHint.isEmpty{Text(m.photoHint).roundType(13,.medium).foregroundColor(muted)}
      HStack{Label(m.admin ? "Администратор":"Аккаунт привязан",systemImage:"checkmark.seal.fill").foregroundColor(graphite);Spacer();Text("ID "+m.uid).foregroundColor(muted)}.roundType(13)
      HStack{
       Button("Обновить профиль"){Task{await m.profile(force:true)}}.tint(graphite)
@@ -386,7 +384,60 @@ struct Home:View{
   title("Помощь")
   DisclosureGroup(isExpanded:$help){Text("Подпись нужна, чтобы iOS могла проверить приложение. Для Apple ID требуется AltStore Classic и AltServer. Для подписи на устройстве выбери свой .p12 и подходящий .mobileprovision.").foregroundColor(muted).padding(.top,8)}label:{row("signature","Как подписать IPA")}.card()
   title("О приложении")
-  Link(destination:URL(string:"https://github.com/mendeveloperr/UnityStore")!){row("info.circle","UnityStore 1.0.4","mentaldev · Исходный код").card()}
+  Link(destination:URL(string:"https://github.com/mendeveloperr/UnityStore")!){row("info.circle","UnityStore 1.0.5","mentaldev · Исходный код").card()}
  }
 }
 @main struct UnityStore:App{var body:some Scene{WindowGroup{Home()}}}
+
+private struct VersionNotes:View {
+ let version:String
+ @State private var remote=""
+ private let bundled="""
+Добавлено
+- В настройках можно выбрать сетку или список. В сетке каждая функция открывается на отдельной странице с описанием. Чтобы вернуться на шаг назад, смахните вправо.
+- В TikTok UI появились собственные вкладки, фон и графитовый акцент. Каждая дизайн-система запоминает свой цвет.
+- Можно выбрать стиль и темп анимаций, включить парение карточек, настроить интенсивность и затухание размытия в движении.
+- «Следующая часть» распознаёт номер серии в описании и доступных субтитрах. В конце ролика кнопка ведёт к продолжению у автора или запускает поиск TikTok по названию и номеру следующей части.
+- При входе в профиль аватар плавно раскрывается. У значка настроек UnityTok теперь та же форма и анимация, что у аватара.
+- Для удержания видео можно выбрать скорость от 2× до 5× с шагом 0,5×. В меню видео доступны два ряда скоростей. Максимальная скорость зависит от плеера.
+- В «Что нового» можно раскрыть историю каждой версии и посмотреть число активных установок за 30 дней. Участие в подсчёте добровольное.
+- Подписи и значки репостов можно окрашивать в цвет акцента. Приветствие при обновлении открывает список изменений.
+
+Исправлено
+- Шапка настроек прокручивается вместе со страницей. Переключатель вида находится рядом с заголовком. Уменьшены отступы до функций.
+- Кнопки нижней панели повторяют её скругление. Верхние вкладки можно прокрутить, если они не помещаются на экране.
+- Полоса перемотки остаётся видимой. Её, шрифт, тактильную отдачу, интенсивность перелистывания, регион и иконку паузы можно отключать без потери настроек.
+- В новом виде профиля уточнено положение аватара. Описание и вкладки объединены в одну карточку.
+- Динамический фон и Ambient быстрее реагируют на смену ролика. Описание видео раскрывается прямо в ленте.
+- Панель гирлянды, новогоднее поздравление и клавиатура код-пароля учитывают выбранное оформление.
+"""
+ private var lines:[String] {
+  let text=remote.isEmpty && version=="1.1.7" ? bundled:remote
+  if text.isEmpty{return ["Полный список изменений доступен по ссылке ниже."]}
+  var result=text.components(separatedBy:.newlines).filter{!$0.isEmpty}
+  if !result.contains("Удалено"){result += ["Удалено","- Нет удалений."]}
+  return result
+ }
+ var body:some View {
+  VStack(alignment:.leading,spacing:10){
+   ForEach(Array(lines.enumerated()),id:\.offset){entry in
+    let line=entry.element
+    if line.hasPrefix("- "){Text("• "+String(line.dropFirst(2))).fixedSize(horizontal:false,vertical:true)}
+    else{Text(line.uppercased()).roundType(15,.heavy).foregroundColor(.white).padding(.top,8)}
+   }
+  }.task(id:version){
+   remote=""
+   guard version.first?.isNumber==true,let u=URL(string:"https://raw.githubusercontent.com/mendeveloperr/UnityTok-Source/main/CHANGELOG.md"),
+    let (data,_)=try? await URLSession.shared.data(from:u),let text=String(data:data,encoding:.utf8),!Task.isCancelled else{return}
+   var found=false,rows=[String]()
+   for row in text.components(separatedBy:.newlines){
+    let value=row.trimmingCharacters(in:.whitespaces)
+    if value.hasPrefix("#"){
+     if found{break}
+     found=value.drop(while:{$0=="#" || $0==" "})=="UnityTok "+version
+    }else if found && !value.isEmpty{rows.append(value)}
+   }
+   if rows.contains("Добавлено"){remote=rows.joined(separator:"\n")}
+  }
+ }
+}

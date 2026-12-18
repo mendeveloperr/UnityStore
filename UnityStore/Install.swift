@@ -122,6 +122,7 @@ struct InstallView:View{
  @State private var profile:Data?
  @State private var password=""
  @State private var picker=false
+ @State private var selectingKey=false
  @State private var working=false
  @State private var status=""
  @State private var signed:URL?
@@ -176,10 +177,13 @@ struct InstallView:View{
   }.background(Color.black.ignoresSafeArea()).preferredColorScheme(.dark).tint(graphite).foregroundColor(.white)
    .interactiveDismissDisabled(working)
    .sheet(isPresented:$sharing){if let url=shareURL{Share(file:url)}}
-   .fileImporter(isPresented:$picker,allowedContentTypes:[.item],allowsMultipleSelection:true){result in
-    do{
-     let urls=try result.get()
-     guard !urls.isEmpty,urls.count<=2 else{throw StoreError("Выбери один .p12 и один .mobileprovision или добавь их по очереди.")}
+   .sheet(isPresented:$picker){
+    StoreFilePicker{url in
+     picker=false
+     guard let url else{return}
+     let ext=selectingKey ? "p12":"mobileprovision"
+     guard url.pathExtension.lowercased()==ext else{status="Выбери файл ."+ext;return}
+     let urls=[url]
      working=true
      status="Импорт файлов…"
      Task{
@@ -191,7 +195,7 @@ struct InstallView:View{
        signed=nil;status=""
       }catch{status=error.localizedDescription}
      }
-    }catch{status=error.localizedDescription}
+    }
    }
  }
  nonisolated static func readFiles(_ urls:[URL]) throws -> [String:Data]{
@@ -217,9 +221,15 @@ struct InstallView:View{
  var certificate:some View{
   VStack(alignment:.leading,spacing:14){
    Text("Подпись на iPhone").roundType(20)
-   Label("Сертификат .p12",systemImage:key==nil ? "circle":"checkmark.circle.fill")
-   Label("Профиль .mobileprovision",systemImage:profile==nil ? "circle":"checkmark.circle.fill")
-   Button{picker=true}label:{Label("Выбрать файлы",systemImage:"folder.fill").padding(14).frame(maxWidth:.infinity).background(.white.opacity(0.07),in:RoundedRectangle(cornerRadius:15))}
+   ForEach(["p12","mobileprovision"],id:\.self){ext in
+    let ready=ext=="p12" ? key != nil : profile != nil
+    Button{selectingKey=ext=="p12";picker=true}label:{
+     HStack{Image(systemName:ready ? "checkmark.circle.fill":"folder.fill")
+      Text((ready ? "Заменить .":"Выбрать .")+ext).minimumScaleFactor(0.75)
+      Spacer();Image(systemName:"chevron.right")
+     }.padding(14).background(.white.opacity(0.07),in:RoundedRectangle(cornerRadius:15))
+    }
+   }
    SecureField("Пароль .p12",text:$password).padding(14).background(.black.opacity(0.4),in:RoundedRectangle(cornerRadius:15))
    Text("Ключ, профиль и пароль обрабатываются на iPhone. Для установки требуется действующий профиль для этого устройства. Подписанный IPA содержит профиль.").font(.footnote)
    action("Скачать и подписать","signature"){prepare(true)}.opacity(key==nil || profile==nil ? 0.4:1).disabled(key==nil || profile==nil)
@@ -262,5 +272,23 @@ struct InstallView:View{
     UIApplication.shared.open(url,options:[:]){ok in status=ok ? "Подтверди установку в iOS. Если система отклонит установку, сохрани подписанный IPA.":"iOS не открыла установщик. Сохрани подписанный IPA."}
    }}
   }catch{status=error.localizedDescription}
+ }
+}
+
+private struct StoreFilePicker:UIViewControllerRepresentable {
+ let receive:(URL?)->Void
+ func makeCoordinator()->Delegate{Delegate(receive)}
+ func makeUIViewController(context:Context)->UIDocumentPickerViewController{
+  let view=UIDocumentPickerViewController(forOpeningContentTypes:[.data,.item],asCopy:true)
+  view.allowsMultipleSelection=false
+  view.delegate=context.coordinator
+  return view
+ }
+ func updateUIViewController(_ controller:UIDocumentPickerViewController,context:Context){}
+ final class Delegate:NSObject,UIDocumentPickerDelegate {
+  let receive:(URL?)->Void
+  init(_ callback:@escaping (URL?)->Void){receive=callback}
+  func documentPicker(_ controller:UIDocumentPickerViewController,didPickDocumentsAt urls:[URL]){receive(urls.first)}
+  func documentPickerWasCancelled(_ controller:UIDocumentPickerViewController){receive(nil)}
  }
 }

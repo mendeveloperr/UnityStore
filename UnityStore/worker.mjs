@@ -57,6 +57,16 @@ export class Store extends DurableObject{
    const resp=await fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/sendMessage",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
    return json({},resp.ok?200:502);
   };
+  if(cmd==="/avatar"){
+   if(id==="reset"){
+    await db.delete("avatar:"+uid);
+    return say("Снова используется фото профиля Telegram.");
+   }
+   const photo=m.photo?.find(x=>x.width>=160 && x.file_size<=1048576)||m.photo?.[0];
+   if(!photo?.file_id)return say("Отправь фотографию с подписью /avatar. Для возврата к фото Telegram отправь /avatar reset.");
+   await db.put("avatar:"+uid,photo.file_id);
+   return say("В UnityStore нажми «Обновить профиль». Для отмены отправь /avatar reset.");
+  }
   if(cmd==="/start" && !id){
    return say("<b>UnityStore</b>   ·   Вход через Telegram\n\nОткрой <b>Настройки → Аккаунт</b> в UnityStore. Запроси код и вставь его в поле входа.",[[{text:"Получить код",url:"https://t.me/unitytokbot?start=login"}]]);
   }
@@ -124,18 +134,19 @@ export class Store extends DurableObject{
   profile.name=[chat?.first_name,chat?.last_name].filter(Boolean).join(" ");
   profile.username=chat?.username||"";
   const sizes=photos?.photos?.[0]||[];
-  const ids=new Set([chat?.photo?.small_file_id,...sizes.slice(0,2).map(p=>p.file_id),chat?.photo?.big_file_id]);
+  const ids=new Set([await db.get("avatar:"+uid),...sizes.map(p=>p.file_id),chat?.photo?.small_file_id,chat?.photo?.big_file_id]);
   for(const id of ids){
    if(!id)continue;
    try{
     const file=await api("getFile",{file_id:id});
     if(!file?.file_path || file.file_size>1048576)continue;
-    const r=await fetch("https://api.telegram.org/file/bot"+this.env.TOKEN+"/"+file.file_path,{redirect:"error",signal:AbortSignal.timeout(3500)});
+    const r=await fetch("https://api.telegram.org/file/bot"+this.env.TOKEN+"/"+file.file_path,{headers:{"Accept":"image/*","Accept-Encoding":"identity"},redirect:"error",signal:AbortSignal.timeout(3500)});
     if(!r.ok)continue;
     const bytes=new Uint8Array(await r.arrayBuffer());
     if(!bytes.length || bytes.length>1048576)continue;
     let binary="";
     for(let i=0;i<bytes.length;i+=4096)binary+=String.fromCharCode(...bytes.subarray(i,i+4096));
+    if(bytes[0]===60)continue;
     profile.photo=btoa(binary);
     break;
    }catch{}
