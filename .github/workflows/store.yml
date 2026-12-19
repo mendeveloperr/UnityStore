@@ -46,10 +46,34 @@ jobs:
           cp -R StoreBuild/Build/Products/Release-iphoneos/UnityStore.app/. "$app/"
           cp Zsign/LICENSE "$app/Zsign-LICENSE.txt"
           cp StoreBuild/SourcePackages/checkouts/ZIPFoundation/LICENSE* "$app/"
-          cp UnityStore/icon.png "$app/logo.png"
+          # Apply the graphite palette to the original UnityStore artwork.
+          cat > palette.swift <<'SWIFT'
+          import AppKit
+          let source = NSImage(contentsOfFile:"UnityStore/icon.png")!
+          var rect = NSRect(origin:.zero,size:source.size)
+          let original = source.cgImage(forProposedRect:&rect,context:nil,hints:nil)!
+          let pixels = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:1024,pixelsHigh:1024,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bitmapFormat:.alphaNonpremultiplied,bytesPerRow:4096,bitsPerPixel:32)!
+          let input = NSBitmapImageRep(cgImage:original)
+          for y in 0..<1024 {
+            for x in 0..<1024 {
+              let c = input.colorAt(x:x,y:y)!.usingColorSpace(.deviceRGB)!
+              let gray = 0.30*c.redComponent + 0.59*c.greenComponent + 0.11*c.blueComponent
+              let i = y*4096 + x*4
+              let value = Int(gray*251)
+              let data = pixels.bitmapData!
+              data[i]=UInt8(value)
+              data[i+1]=UInt8(value+1)
+              data[i+2]=UInt8(value+4)
+              data[i+3]=255
+            }
+          }
+          try pixels.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"graphite.png"))
+          SWIFT
+          swift palette.swift
+          cp graphite.png "$app/logo.png"
           cp UnityStore/mentaldev.png UnityStore/unitytok.png "$app/"
-          sips -z 120 120 UnityStore/icon.png --out "$app/AppIcon60@2x.png"
-          sips -z 180 180 UnityStore/icon.png --out "$app/AppIcon60@3x.png"
+          sips -z 120 120 graphite.png --out "$app/AppIcon60@2x.png"
+          sips -z 180 180 graphite.png --out "$app/AppIcon60@3x.png"
           python3 - <<'PY'
           import plistlib
           p=dict(CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="7",CFBundleShortVersionString="1.0.6",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
