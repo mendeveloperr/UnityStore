@@ -76,7 +76,7 @@ jobs:
           sips -z 180 180 graphite.png --out "$app/AppIcon60@3x.png"
           python3 - <<'PY'
           import plistlib
-          p=dict(CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="7",CFBundleShortVersionString="1.0.6",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
+          p=dict(CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="8",CFBundleShortVersionString="1.0.7",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
           plistlib.dump(p,open("Payload/UnityStore.app/Info.plist","wb"))
           PY
           codesign --deep --force -s - "$app"

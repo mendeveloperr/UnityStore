@@ -206,7 +206,46 @@ extension View{
   font(.system(size:size,weight:weight,design:.rounded))
  }
 }
+enum StoreMotion {
+ static let spring = Animation.interactiveSpring(response:0.41,dampingFraction:0.69,blendDuration:0.09)
+ static let snap = Animation.interactiveSpring(response:0.32,dampingFraction:0.62,blendDuration:0.07)
+ static func enter(_ reduced:Bool)->AnyTransition{
+  reduced ? .opacity : .scale(scale:0.94,anchor:.top).combined(with:.offset(y:14)).combined(with:.opacity)
+ }
+}
+struct ElasticButton:ButtonStyle {
+ @Environment(\.accessibilityReduceMotion) private var reduced
+ @Environment(\.isEnabled) private var enabled
+ func makeBody(configuration:Configuration)->some View {
+  let down=configuration.isPressed
+  return configuration.label
+   .contentShape(Rectangle())
+   .scaleEffect(x:down && !reduced ? 0.974:1,y:down && !reduced ? 0.924:1)
+   .opacity(!enabled ? 0.48 : down ? 0.77:1)
+   .animation(reduced ? nil : down ? .easeOut(duration:0.085) : StoreMotion.snap,value:down)
+ }
+}
+private struct CardArrival:ViewModifier {
+ @Environment(\.accessibilityReduceMotion) var reduced
+ @State private var entered=false
+ let index:Int
+ func body(content:Content)->some View{
+  content
+   .opacity(entered || reduced ? 1:0)
+   .offset(y:entered || reduced ? 0:18)
+   .scaleEffect(x:entered || reduced ? 1:0.95,y:entered || reduced ? 1:0.88,anchor:.top)
+   .animation(reduced ? nil:StoreMotion.spring.delay(0.038*Double(index)),value:entered)
+   .onAppear{entered=true}
+ }
+}
+extension View {
+ func arrive(_ index:Int)->some View{modifier(CardArrival(index:index))}
+}
 struct Home:View{
+ @Namespace private var navigation
+ @Environment(\.accessibilityReduceMotion) var reduced
+ private var motion:Animation?{reduced ? nil:StoreMotion.spring}
+
  @StateObject var m=Model()
  @State var settings=false
  @State var detail=false
@@ -224,20 +263,22 @@ struct Home:View{
   ZStack{
    LinearGradient(colors:[Color(white:0.083),Color(white:0.019)],startPoint:.topLeading,endPoint:.bottomTrailing).ignoresSafeArea()
    VStack(spacing:0){
-    header.padding(.horizontal,16).padding(.vertical,12)
+    header.animation(motion,value:detail).animation(motion,value:settings).padding(.horizontal,16).padding(.vertical,12)
     ScrollView{
      VStack(alignment:.leading,spacing:15){
       if detail{product}else if settings{preferences}else{catalog}
      }.padding(.horizontal,16).padding(.top,6).padding(.bottom,24)
     }.scrollDismissesKeyboard(.interactively).id(detail ? 2 : settings ? 1:0)
+     .transition(reduced ? .opacity : .asymmetric(insertion:.offset(x:detail || settings ? 36 : -36).combined(with:.opacity),removal:.opacity))
     if !detail{
      HStack(spacing:5){
       tab(false,"Магазин","bag.fill")
       tab(true,"Настройки","gearshape.fill")
      }.padding(7).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:30)).padding(.horizontal,16).padding(.vertical,8)
+      .transition(reduced ? .opacity : .move(edge:.bottom).combined(with:.opacity))
     }
-   }
-  }.preferredColorScheme(.dark).tint(graphite).foregroundStyle(Color.white)
+   }.animation(motion,value:settings).animation(motion,value:detail)
+  }.buttonStyle(ElasticButton()).preferredColorScheme(.dark).tint(graphite).foregroundStyle(Color.white)
    .alert("UnityStore",isPresented:Binding(get:{!m.error.isEmpty},set:{if !$0{m.error=""}})){Button("ОК"){m.error=""}}message:{Text(m.error)}
    .sheet(isPresented:$install){InstallView(model:m).preferredColorScheme(.dark)}
    .sheet(isPresented:$show){if let url=m.file{Share(file:url)}}
@@ -246,10 +287,14 @@ struct Home:View{
    .onOpenURL{url in if url.host=="update"{detail=true;settings=false;m.run{try await m.refresh()}}}
  }
  func tab(_ selected:Bool,_ title:String,_ symbol:String)->some View{
-  Button{withAnimation(.easeInOut(duration:0.22)){settings=selected;search=false;query=""}}label:{
-   HStack(spacing:9){Image(systemName:symbol);Text(title).lineLimit(1).minimumScaleFactor(0.75)}.frame(maxWidth:.infinity)
+  Button{withAnimation(motion){settings=selected;search=false;query=""}}label:{
+   HStack(spacing:9){Image(systemName:symbol).rotationEffect(.degrees(!reduced && selected && settings ? 60:0)).scaleEffect(!reduced && settings==selected ? 1.14:1);Text(title).lineLimit(1).minimumScaleFactor(0.75)}.frame(maxWidth:.infinity)
     .roundType(15,.heavy).frame(height:52)
-    .foregroundColor(settings==selected ? ink:.white).background(settings==selected ? graphite:.clear,in:Capsule())
+    .foregroundColor(settings==selected ? ink:.white).background{
+     if settings==selected{
+      Capsule().fill(graphite).matchedGeometryEffect(id:"tab",in:navigation)
+     }
+    }
   }.accessibilityLabel(title)
  }
  var header:some View{
@@ -264,7 +309,7 @@ struct Home:View{
    Spacer()
    if m.busy{ProgressView()}
    if !detail && !settings{
-    Button{search.toggle();query=""}label:{Image(systemName:search ? "xmark":"magnifyingglass").frame(width:40,height:44)}.accessibilityLabel("Поиск")
+    Button{withAnimation(motion){search.toggle();query=""}}label:{Image(systemName:search ? "xmark":"magnifyingglass").frame(width:40,height:44)}.accessibilityLabel("Поиск")
     Button{settings=true;account=true}label:{
      userAvatar(38).frame(width:44,height:44)
     }.accessibilityLabel("Аккаунт")
@@ -274,6 +319,14 @@ struct Home:View{
  func icon(_ n:CGFloat)->some View{ProductIcon(size:n)}
  var author:some View{HStack(spacing:0){Text("mentaldev").roundType(16,.bold).foregroundStyle(LinearGradient(colors:[graphite,Color(white:0.58)],startPoint:.leading,endPoint:.trailing))}}
  var cover:some View{
+  StoreCover(detail:detail,version:version)
+ }
+ private struct StoreCover:View {
+  let detail:Bool
+  let version:String
+  @Environment(\.accessibilityReduceMotion) var reduced
+  @State private var unfolded=false
+  var body:some View{
   VStack(alignment:.leading,spacing:14){
    HStack{
     Label(version,systemImage:"checkmark.seal.fill").roundType(14).padding(.horizontal,14).padding(.vertical,9).background(ink,in:Capsule())
@@ -281,7 +334,10 @@ struct Home:View{
     Image(systemName:detail ? "iphone":"arrow.up.right").roundType(19).foregroundColor(ink)
    }
    HStack(spacing:14){
-    icon(detail ? 74:92)
+    ProductIcon(size:detail ? 74:92)
+     .rotationEffect(.degrees(unfolded || reduced ? 0 : -10))
+     .scaleEffect(unfolded || reduced ? 1:0.76)
+     .animation(reduced ? nil:StoreMotion.spring.delay(0.055),value:unfolded)
     VStack(alignment:.leading,spacing:4){
      Text("UnityTok").roundType(35,.heavy).minimumScaleFactor(0.65).lineLimit(1)
      Text("mentaldev").roundType(16,.semibold)
@@ -295,12 +351,14 @@ struct Home:View{
      GeometryReader{geo in
       ForEach(0..<9,id:\.self){i in
        RoundedRectangle(cornerRadius:52).stroke(.white.opacity(0.32),lineWidth:2)
-        .frame(width:210,height:210).rotationEffect(.degrees(Double(i)*6+16))
+        .frame(width:210,height:210).rotationEffect(.degrees(Double(i)*(unfolded || reduced ? 6:1)+(detail ? 38:16)))
         .position(x:geo.size.width-20,y:12)
+        .animation(reduced ? nil:StoreMotion.spring.delay(Double(i)*0.019),value:unfolded)
       }
      }
     }
-   }.clipShape(RoundedRectangle(cornerRadius:36,style:.continuous))
+   }.clipShape(RoundedRectangle(cornerRadius:36,style:.continuous)).onAppear{unfolded=true}
+ }
  }
  var launch:some View{
   Button{install=true}label:{
@@ -322,26 +380,26 @@ struct Home:View{
   }.card()
  }
  @ViewBuilder var catalog:some View{
-  if search{TextField("Название или автор",text:$query).textFieldStyle(.roundedBorder)}
+  if search{TextField("Название или автор",text:$query).textFieldStyle(.roundedBorder).transition(StoreMotion.enter(reduced))}
   if query.isEmpty || "UnityTok mentaldev TikTok".localizedCaseInsensitiveContains(query){
-   Button{detail=true}label:{cover}.buttonStyle(.plain)
-   launch
+   Button{detail=true}label:{cover}.buttonStyle(ElasticButton()).arrive(0)
+   launch.arrive(1)
    HStack(spacing:10){
-    Button{detail=true;expanded=true}label:{tile("sparkles","Что нового",version)}
-    Link(destination:tg){tile("paperplane.fill","Telegram","@unitytok")}
-   }.buttonStyle(.plain)
+    Button{detail=true;expanded=true}label:{tile("sparkles","Что нового",version)}.arrive(2)
+    Link(destination:tg){tile("paperplane.fill","Telegram","@unitytok")}.arrive(3)
+   }.buttonStyle(ElasticButton())
    Link(destination:URL(string:repo+"/tree/main/src")!){
     HStack{Image(systemName:"chevron.left.forwardslash.chevron.right");Text("Исходники UnityTok");Spacer();Image(systemName:"arrow.up.right")}.roundType(15).padding(18).foregroundColor(graphite)
    }
   }else{Text("Ничего не найдено").card()}
  }
  @ViewBuilder var product:some View{
-  cover
-  launch
+  cover.arrive(0)
+  launch.arrive(1)
   VStack(alignment:.leading,spacing:10){
    Text("Описание").roundType(19)
    Text("Настрой ленту TikTok под себя. Выбирай оформление, меняй скорость видео и сохраняй ролики и фотографии. Мод уже встроен в IPA. Выбери установку через AltStore Classic, свой сертификат или экспорт IPA.").roundType(16,.medium).foregroundColor(muted)
-  }.card()
+  }.card().arrive(2)
   HStack(spacing:10){
    Link(destination:tg){Label("Telegram",systemImage:"paperplane.fill").padding(.horizontal,16).frame(height:44).overlay(Capsule().stroke(graphite.opacity(0.55)))}
    Link(destination:URL(string:repo+"/tree/main/src")!){Label("Исходники",systemImage:"chevron.left.forwardslash.chevron.right").padding(.horizontal,16).frame(height:44).overlay(Capsule().stroke(graphite.opacity(0.55)))}
@@ -352,7 +410,7 @@ struct Home:View{
     VersionNotes(version:version)
     Link("История версий",destination:URL(string:repo+"/blob/main/CHANGELOG.md")!)
    }.roundType(15,.medium).foregroundColor(muted).frame(maxWidth:.infinity,alignment:.leading).padding(.top,6)
-  }label:{Text("Что нового").roundType(19)}.card()
+  }label:{Text("Что нового").roundType(19)}.card().animation(motion,value:expanded)
  }
  func title(_ text:String)->some View{Text(text.uppercased()).roundType(13,.heavy).tracking(1.6).foregroundColor(muted).padding(.leading,12).padding(.top,9)}
  func row(_ symbol:String,_ text:String,_ caption:String="")->some View{
@@ -373,7 +431,7 @@ struct Home:View{
  }
  var identity:some View{
   VStack(alignment:.leading,spacing:16){
-   Button{withAnimation(.easeInOut(duration:0.2)){account.toggle()}}label:{
+   Button{withAnimation(motion){account.toggle()}}label:{
     HStack(spacing:14){
      userAvatar(58)
      VStack(alignment:.leading,spacing:5){
@@ -383,7 +441,7 @@ struct Home:View{
      Spacer()
      Image(systemName:"chevron.down").rotationEffect(.degrees(account ? 180:0)).foregroundColor(muted)
     }.contentShape(Rectangle())
-   }.buttonStyle(.plain)
+   }.buttonStyle(ElasticButton())
    if account{
     Divider()
     if m.uid.isEmpty{loginBox}else{
@@ -396,7 +454,7 @@ struct Home:View{
      }.buttonStyle(.bordered)
     }
    }
-  }.card()
+  }.card().animation(motion,value:m.uid)
  }
  var loginBox:some View{
   VStack(alignment:.leading,spacing:13){
@@ -421,7 +479,7 @@ struct Home:View{
  }
  @ViewBuilder var preferences:some View{
   title("Аккаунт")
-  identity
+  identity.arrive(0)
   if m.admin{
    title("Управление")
    VStack(spacing:12){
@@ -432,13 +490,13 @@ struct Home:View{
    }.textFieldStyle(.roundedBorder).card()
   }
   title("Установка")
-  Button{install=true}label:{row("signature","Подпись и установка","Apple ID, сертификат или IPA").card()}
+  Button{install=true}label:{row("signature","Подпись и установка","Apple ID, сертификат или IPA").card()}.arrive(1)
   title("Обновления")
   VStack(alignment:.leading,spacing:16){
    Toggle(isOn:$auto){row("bell.fill","Автопроверка","При возврате в магазин")}.tint(graphite)
    Divider()
    Button{m.run{try await m.refresh();m.error="Доступна версия "+version}}label:{row("arrow.clockwise","Проверить сейчас")}.disabled(m.busy)
-  }.card()
+  }.card().arrive(2)
   title("Хранилище")
   Button{do{try m.clear()}catch{m.error=error.localizedDescription}}label:{
    row("trash","Очистить загрузки",m.file==nil ? "Нет текущей загрузки":"UnityTok "+version).card()
@@ -446,7 +504,7 @@ struct Home:View{
   title("Помощь")
   DisclosureGroup(isExpanded:$help){Text("Подпись нужна, чтобы iOS могла проверить приложение. Для Apple ID требуется AltStore Classic и AltServer. Для подписи на устройстве выбери свой .p12 и подходящий .mobileprovision.").foregroundColor(muted).padding(.top,8)}label:{row("signature","Как подписать IPA")}.card()
   title("О приложении")
-  Link(destination:URL(string:"https://github.com/mendeveloperr/UnityStore")!){row("info.circle","UnityStore 1.0.6","mentaldev · Исходный код").card()}
+  Link(destination:URL(string:"https://github.com/mendeveloperr/UnityStore")!){row("info.circle","UnityStore 1.0.7","mentaldev · Исходный код").card()}
  }
 }
 @main struct UnityStore:App{var body:some Scene{WindowGroup{Home()}}}

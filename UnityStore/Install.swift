@@ -122,6 +122,9 @@ enum LocalSigner{
  }
 }
 struct InstallView:View{
+ @Namespace private var methods
+ @Environment(\.accessibilityReduceMotion) private var reduced
+ private var motion:Animation?{reduced ? nil:StoreMotion.spring}
  @ObservedObject var model:Model
  @Environment(\.dismiss) var dismiss
  @State private var key:Data?
@@ -140,12 +143,16 @@ struct InstallView:View{
  @State private var job:UUID?
  @State private var mode=0
  func method(_ id:Int,_ symbol:String,_ title:String)->some View{
-  Button{withAnimation(.easeInOut(duration:0.18)){mode=id;status="";sent=nil;job=nil}}label:{
+  Button{withAnimation(motion){mode=id;status="";sent=nil;job=nil}}label:{
    VStack(spacing:8){
-    Image(systemName:symbol).roundType(21)
+    Image(systemName:symbol).roundType(21).scaleEffect(mode==id && !reduced ? 1.14:1)
     Text(title).roundType(13).lineLimit(1).minimumScaleFactor(0.7)
    }.frame(maxWidth:.infinity,minHeight:76).foregroundColor(mode==id ? ink:graphite)
-    .background(mode==id ? graphite:panel,in:RoundedRectangle(cornerRadius:22,style:.continuous))
+    .background{
+     if mode==id{
+      RoundedRectangle(cornerRadius:22,style:.continuous).fill(graphite).matchedGeometryEffect(id:"method",in:methods)
+     }
+    }
   }
  }
  func action(_ title:String,_ symbol:String,_ perform:@escaping ()->Void)->some View{
@@ -164,7 +171,7 @@ struct InstallView:View{
      Button{dismiss()}label:{Image(systemName:"xmark").frame(width:44,height:44).background(panel,in:Circle())}.accessibilityLabel("Закрыть")
     }
     Text("Подпись и установка").roundType(25,.heavy)
-    HStack(spacing:8){method(0,"apple.logo","Apple ID");method(1,"checkmark.seal","Сертификат");method(2,"square.and.arrow.up","Файл")}
+    HStack(spacing:8){method(0,"apple.logo","Apple ID");method(1,"checkmark.seal","Сертификат");method(2,"square.and.arrow.up","Файл")}.padding(5).background(panel,in:RoundedRectangle(cornerRadius:26)).arrive(1)
     if working || !status.isEmpty{
      VStack(alignment:.leading,spacing:12){
       let progress=model.fraction ?? sent
@@ -174,10 +181,10 @@ struct InstallView:View{
        if let value=progress{Text(value,format:.percent.precision(.fractionLength(0))).monospacedDigit().roundType(16)}
       }
       if let value=progress{
-       ProgressView(value:value).tint(graphite).scaleEffect(x:1,y:2).animation(.linear(duration:0.16),value:value)
+       ProgressView(value:value).tint(graphite).scaleEffect(x:1,y:2).animation(reduced ? nil:.linear(duration:0.16),value:value)
       }else if working{ProgressView().progressViewStyle(.linear).tint(graphite)}
       if !model.amount.isEmpty{Text(model.amount).foregroundColor(muted).roundType(13)}
-     }.card()
+     }.card().transition(StoreMotion.enter(reduced))
     }
     VStack(alignment:.leading,spacing:16){
      if mode==0{
@@ -191,8 +198,12 @@ struct InstallView:View{
       Text("Сохрани IPA в «Файлы» или отправь в приложение для подписи.").foregroundColor(muted)
       action("Поделиться IPA","square.and.arrow.up"){prepare(false)}
      }
-    }.roundType(15,.medium).card()
-   }.padding(18).disabled(working)
+    }.roundType(15,.medium).card().id(mode).transition(StoreMotion.enter(reduced)).arrive(2)
+   }.padding(18).disabled(working).buttonStyle(ElasticButton())
+    .animation(motion,value:working || !status.isEmpty)
+    .animation(motion,value:signed)
+    .animation(motion,value:key != nil)
+    .animation(motion,value:profile != nil)
   }.background(Color.black.ignoresSafeArea()).preferredColorScheme(.dark).tint(graphite).foregroundColor(.white)
    .interactiveDismissDisabled(working)
    .sheet(isPresented:$sharing){if let url=shareURL{Share(file:url)}}
