@@ -207,6 +207,17 @@ extension View{
  }
 }
 enum StoreMotion {
+ static func navigation(_ reduced:Bool)->Animation {
+  reduced ? .easeInOut(duration:0.18) : .spring(response:0.46,dampingFraction:0.78,blendDuration:0.1)
+ }
+ static func page(_ reduced:Bool,leading:Bool)->AnyTransition {
+  if reduced{return .opacity}
+  let edge:Edge=leading ? .leading:.trailing
+  let anchor:UnitPoint=leading ? .leading:.trailing
+  return .asymmetric(
+   insertion:.move(edge:edge).combined(with:.scale(scale:0.91,anchor:anchor)).combined(with:.opacity),
+   removal:.offset(x:leading ? -85:85).combined(with:.scale(scale:0.93,anchor:anchor)).combined(with:.opacity))
+ }
  static let spring = Animation.interactiveSpring(response:0.41,dampingFraction:0.69,blendDuration:0.09)
  static let snap = Animation.interactiveSpring(response:0.32,dampingFraction:0.62,blendDuration:0.07)
  static func enter(_ reduced:Bool)->AnyTransition{
@@ -244,18 +255,33 @@ extension View {
 struct Home:View{
  @Namespace private var navigation
  @Environment(\.accessibilityReduceMotion) var reduced
- private var motion:Animation?{reduced ? nil:StoreMotion.spring}
+ private var motion:Animation{StoreMotion.navigation(reduced)}
 
  @StateObject var m=Model()
- @State var settings=false
- @State var detail=false
- @State var search=false
+ private enum Page:Int {case store,settings,product,notes}
+ @State private var page:Page = .store
+ private var settings:Bool{page == .settings}
+ private var detail:Bool{page == .product || page == .notes}
+ private func navigate(_ destination:Page,openAccount:Bool=false){
+  withAnimation(motion){
+   if openAccount{account=true}
+   page=destination
+  }
+ }
+ private func screen<Content:View>(_ destination:Page,@ViewBuilder content:()->Content)->some View {
+  ScrollView{
+   VStack(alignment:.leading,spacing:15){content()}
+    .padding(.horizontal,16).padding(.top,6).padding(.bottom,24)
+  }.scrollDismissesKeyboard(.interactively)
+   .frame(maxWidth:.infinity,maxHeight:.infinity)
+   .transition(StoreMotion.page(reduced,leading:destination == .store))
+   .zIndex(Double(destination.rawValue)+1)
+ }
  @State var account=false
  @State var show=false
  @State var install=false
  @State var expanded=true
  @State var help=false
- @State var query=""
  @AppStorage("store.auto") var auto=true
  @Environment(\.scenePhase) var phase
  var version:String{m.version.isEmpty ? "Проверка…":m.version}
@@ -263,13 +289,16 @@ struct Home:View{
   ZStack{
    LinearGradient(colors:[Color(white:0.083),Color(white:0.019)],startPoint:.topLeading,endPoint:.bottomTrailing).ignoresSafeArea()
    VStack(spacing:0){
-    header.animation(motion,value:detail).animation(motion,value:settings).padding(.horizontal,16).padding(.vertical,12)
-    ScrollView{
-     VStack(alignment:.leading,spacing:15){
-      if detail{product}else if settings{preferences}else{catalog}
-     }.padding(.horizontal,16).padding(.top,6).padding(.bottom,24)
-    }.scrollDismissesKeyboard(.interactively).id(detail ? 2 : settings ? 1:0)
-     .transition(reduced ? .opacity : .asymmetric(insertion:.offset(x:detail || settings ? 36 : -36).combined(with:.opacity),removal:.opacity))
+    header.id(page).transition(reduced ? .opacity:.opacity.combined(with:.offset(y:-14)))
+     .padding(.horizontal,16).padding(.vertical,12)
+    ZStack(alignment:.top){
+     switch page{
+     case .store:screen(.store){catalog}
+     case .settings:screen(.settings){preferences}
+     case .product:screen(.product){product}
+     case .notes:screen(.notes){releaseNotes.card().arrive(0);launch.arrive(1)}
+     }
+    }.clipped().animation(motion,value:page)
     if !detail{
      HStack(spacing:5){
       tab(false,"Магазин","bag.fill")
@@ -277,17 +306,17 @@ struct Home:View{
      }.padding(7).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:30)).padding(.horizontal,16).padding(.vertical,8)
       .transition(reduced ? .opacity : .move(edge:.bottom).combined(with:.opacity))
     }
-   }.animation(motion,value:settings).animation(motion,value:detail)
+   }.animation(motion,value:page)
   }.buttonStyle(ElasticButton()).preferredColorScheme(.dark).tint(graphite).foregroundStyle(Color.white)
    .alert("UnityStore",isPresented:Binding(get:{!m.error.isEmpty},set:{if !$0{m.error=""}})){Button("ОК"){m.error=""}}message:{Text(m.error)}
    .sheet(isPresented:$install){InstallView(model:m).preferredColorScheme(.dark)}
    .sheet(isPresented:$show){if let url=m.file{Share(file:url)}}
    .onAppear{m.run{try await m.refresh()}}
    .onChange(of:phase){p in if p == .active && auto && !m.signingIn{m.run{try await m.refresh()}}}
-   .onOpenURL{url in if url.host=="update"{detail=true;settings=false;m.run{try await m.refresh()}}}
+   .onOpenURL{url in if url.host=="update"{navigate(.product);m.run{try await m.refresh()}}}
  }
  func tab(_ selected:Bool,_ title:String,_ symbol:String)->some View{
-  Button{withAnimation(motion){settings=selected;search=false;query=""}}label:{
+  Button{navigate(selected ? .settings:.store)}label:{
    HStack(spacing:9){Image(systemName:symbol).rotationEffect(.degrees(!reduced && selected && settings ? 60:0)).scaleEffect(!reduced && settings==selected ? 1.14:1);Text(title).lineLimit(1).minimumScaleFactor(0.75)}.frame(maxWidth:.infinity)
     .roundType(15,.heavy).frame(height:52)
     .foregroundColor(settings==selected ? ink:.white).background{
@@ -300,8 +329,8 @@ struct Home:View{
  var header:some View{
   HStack(spacing:10){
    if detail{
-    Button{detail=false}label:{Image(systemName:"arrow.left").frame(width:40,height:44)}.accessibilityLabel("Назад")
-    ProductIcon(size:34);Text("UnityTok")
+    Button{navigate(.store)}label:{Image(systemName:"arrow.left").frame(width:40,height:44)}.accessibilityLabel("Назад")
+    ProductIcon(size:34);Text(page == .notes ? "Что нового":"UnityTok")
    }else if settings{Text("Настройки")}
    else{
     Text("UnityStore").lineLimit(1).minimumScaleFactor(0.66)
@@ -309,8 +338,7 @@ struct Home:View{
    Spacer()
    if m.busy{ProgressView()}
    if !detail && !settings{
-    Button{withAnimation(motion){search.toggle();query=""}}label:{Image(systemName:search ? "xmark":"magnifyingglass").frame(width:40,height:44)}.accessibilityLabel("Поиск")
-    Button{settings=true;account=true}label:{
+    Button{navigate(.settings,openAccount:true)}label:{
      userAvatar(38).frame(width:44,height:44)
     }.accessibilityLabel("Аккаунт")
    }
@@ -380,18 +408,15 @@ struct Home:View{
   }.card()
  }
  @ViewBuilder var catalog:some View{
-  if search{TextField("Название или автор",text:$query).textFieldStyle(.roundedBorder).transition(StoreMotion.enter(reduced))}
-  if query.isEmpty || "UnityTok mentaldev TikTok".localizedCaseInsensitiveContains(query){
-   Button{detail=true}label:{cover}.buttonStyle(ElasticButton()).arrive(0)
+   Button{navigate(.product)}label:{cover}.buttonStyle(ElasticButton()).arrive(0)
    launch.arrive(1)
    HStack(spacing:10){
-    Button{detail=true;expanded=true}label:{tile("sparkles","Что нового",version)}.arrive(2)
+    Button{navigate(.notes)}label:{tile("sparkles","Что нового",version)}.arrive(2)
     Link(destination:tg){tile("paperplane.fill","Telegram","@unitytok")}.arrive(3)
    }.buttonStyle(ElasticButton())
    Link(destination:URL(string:repo+"/tree/main/src")!){
     HStack{Image(systemName:"chevron.left.forwardslash.chevron.right");Text("Исходники UnityTok");Spacer();Image(systemName:"arrow.up.right")}.roundType(15).padding(18).foregroundColor(graphite)
    }
-  }else{Text("Ничего не найдено").card()}
  }
  @ViewBuilder var product:some View{
   cover.arrive(0)
@@ -404,13 +429,16 @@ struct Home:View{
    Link(destination:tg){Label("Telegram",systemImage:"paperplane.fill").padding(.horizontal,16).frame(height:44).overlay(Capsule().stroke(graphite.opacity(0.55)))}
    Link(destination:URL(string:repo+"/tree/main/src")!){Label("Исходники",systemImage:"chevron.left.forwardslash.chevron.right").padding(.horizontal,16).frame(height:44).overlay(Capsule().stroke(graphite.opacity(0.55)))}
   }.roundType(15).foregroundColor(graphite).minimumScaleFactor(0.8)
-  DisclosureGroup(isExpanded:$expanded){
+  DisclosureGroup(isExpanded:$expanded.animation(motion)){
+   releaseNotes.transition(StoreMotion.enter(reduced))
+  }label:{Text("Что нового").roundType(19)}.card().animation(motion,value:expanded)
+ }
+ var releaseNotes:some View{
    VStack(alignment:.leading,spacing:9){
     Text("UnityTok "+version)
     VersionNotes(version:version)
     Link("История версий",destination:URL(string:repo+"/blob/main/CHANGELOG.md")!)
    }.roundType(15,.medium).foregroundColor(muted).frame(maxWidth:.infinity,alignment:.leading).padding(.top,6)
-  }label:{Text("Что нового").roundType(19)}.card().animation(motion,value:expanded)
  }
  func title(_ text:String)->some View{Text(text.uppercased()).roundType(13,.heavy).tracking(1.6).foregroundColor(muted).padding(.leading,12).padding(.top,9)}
  func row(_ symbol:String,_ text:String,_ caption:String="")->some View{
@@ -443,6 +471,7 @@ struct Home:View{
     }.contentShape(Rectangle())
    }.buttonStyle(ElasticButton())
    if account{
+    VStack(alignment:.leading,spacing:14){
     Divider()
     if m.uid.isEmpty{loginBox}else{
      if !m.photoHint.isEmpty{Text(m.photoHint).roundType(13,.medium).foregroundColor(muted)}
@@ -453,8 +482,9 @@ struct Home:View{
       Button("Выйти",role:.destructive){m.logout()}.tint(.red)
      }.buttonStyle(.bordered)
     }
+    }.transition(StoreMotion.enter(reduced))
    }
-  }.card().animation(motion,value:m.uid)
+  }.card().animation(motion,value:m.uid).animation(motion,value:account)
  }
  var loginBox:some View{
   VStack(alignment:.leading,spacing:13){
@@ -502,9 +532,9 @@ struct Home:View{
    row("trash","Очистить загрузки",m.file==nil ? "Нет текущей загрузки":"UnityTok "+version).card()
   }.disabled(m.busy)
   title("Помощь")
-  DisclosureGroup(isExpanded:$help){Text("Подпись нужна, чтобы iOS могла проверить приложение. Для Apple ID требуется AltStore Classic и AltServer. Для подписи на устройстве выбери свой .p12 и подходящий .mobileprovision.").foregroundColor(muted).padding(.top,8)}label:{row("signature","Как подписать IPA")}.card()
+  DisclosureGroup(isExpanded:$help.animation(motion)){Text("Подпись нужна, чтобы iOS могла проверить приложение. Для Apple ID требуется AltStore Classic и AltServer. Для подписи на устройстве выбери свой .p12 и подходящий .mobileprovision.").foregroundColor(muted).padding(.top,8)}label:{row("signature","Как подписать IPA")}.card()
   title("О приложении")
-  Link(destination:URL(string:"https://github.com/mendeveloperr/UnityStore")!){row("info.circle","UnityStore 1.0.7","mentaldev · Исходный код").card()}
+  Link(destination:URL(string:"https://github.com/mendeveloperr/UnityStore")!){row("info.circle","UnityStore 1.0.8","mentaldev · Исходный код").card()}
  }
 }
 @main struct UnityStore:App{var body:some Scene{WindowGroup{Home()}}}

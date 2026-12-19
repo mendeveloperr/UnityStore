@@ -124,7 +124,7 @@ enum LocalSigner{
 struct InstallView:View{
  @Namespace private var methods
  @Environment(\.accessibilityReduceMotion) private var reduced
- private var motion:Animation?{reduced ? nil:StoreMotion.spring}
+ private var motion:Animation{StoreMotion.navigation(reduced)}
  @ObservedObject var model:Model
  @Environment(\.dismiss) var dismiss
  @State private var key:Data?
@@ -169,8 +169,8 @@ struct InstallView:View{
      }
      Spacer()
      Button{dismiss()}label:{Image(systemName:"xmark").frame(width:44,height:44).background(panel,in:Circle())}.accessibilityLabel("Закрыть")
-    }
-    Text("Подпись и установка").roundType(25,.heavy)
+    }.arrive(0)
+    Text("Подпись и установка").roundType(25,.heavy).arrive(1)
     HStack(spacing:8){method(0,"apple.logo","Apple ID");method(1,"checkmark.seal","Сертификат");method(2,"square.and.arrow.up","Файл")}.padding(5).background(panel,in:RoundedRectangle(cornerRadius:26)).arrive(1)
     if working || !status.isEmpty{
      VStack(alignment:.leading,spacing:12){
@@ -186,7 +186,8 @@ struct InstallView:View{
       if !model.amount.isEmpty{Text(model.amount).foregroundColor(muted).roundType(13)}
      }.card().transition(StoreMotion.enter(reduced))
     }
-    VStack(alignment:.leading,spacing:16){
+    ZStack(alignment:.topLeading){
+     VStack(alignment:.leading,spacing:16){
      if mode==0{
       Text("Через AltStore Classic").roundType(20)
       Text("AltStore Classic использует Apple ID для подписи приложения на твоём устройстве. Установи AltServer на компьютер и подключи iPhone.")
@@ -198,7 +199,9 @@ struct InstallView:View{
       Text("Сохрани IPA в «Файлы» или отправь в приложение для подписи.").foregroundColor(muted)
       action("Поделиться IPA","square.and.arrow.up"){prepare(false)}
      }
-    }.roundType(15,.medium).card().id(mode).transition(StoreMotion.enter(reduced)).arrive(2)
+     }.roundType(15,.medium).card().id(mode)
+      .transition(StoreMotion.page(reduced,leading:mode==0)).zIndex(Double(mode)+1)
+    }.animation(motion,value:mode).arrive(2)
    }.padding(18).disabled(working).buttonStyle(ElasticButton())
     .animation(motion,value:working || !status.isEmpty)
     .animation(motion,value:signed)
