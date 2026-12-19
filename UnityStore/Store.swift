@@ -27,6 +27,16 @@ struct StoreError: LocalizedError {
   SecItemAdd(q as CFDictionary,nil)
  }
 }
+final class DownloadGauge:NSObject,URLSessionTaskDelegate,@unchecked Sendable{
+ private var observation:NSKeyValueObservation?
+ let notify:(Int64,Int64)->Void
+ init(_ notify:@escaping (Int64,Int64)->Void){self.notify=notify}
+ func urlSession(_ session:URLSession,didCreateTask task:URLSessionTask){
+  observation=task.progress.observe(\.completedUnitCount,options:[.initial,.new]){[weak self] value,_ in
+   self?.notify(value.completedUnitCount,value.totalUnitCount)
+  }
+ }
+}
 @MainActor final class Model:ObservableObject{
  @Published var version=""
  @Published var url=""
@@ -54,6 +64,18 @@ struct StoreError: LocalizedError {
  }
  @Published var error=""
  @Published var status=""
+ @Published var fraction:Double?
+ @Published var amount=""
+ private var transfer:UUID?
+ func setStage(_ label:String){
+  status=label;fraction=nil;amount=""
+ }
+ func report(_ current:Int64,_ total:Int64){
+  let value=total>0 ? min(1,Double(current)/Double(total)):nil
+  if let last=fraction,let value,value<last+0.002 && value<1{return}
+  fraction=value
+  amount=ByteCountFormatter.string(fromByteCount:current,countStyle:.file)
+ }
  @Published var code=""
  @Published var build=""
  @Published var name=""
@@ -84,6 +106,7 @@ struct StoreError: LocalizedError {
   Task{defer{busy=false};do{try await work()}catch{self.error=error.localizedDescription}}
  }
  func refresh()async throws{
+  guard status.isEmpty else{return}
   let data=try await call("latest")
   version=data["version"] as? String ?? "";url=data["url"] as? String ?? "";digest=data["sha"] as? String ?? ""
   file=saved
@@ -123,12 +146,20 @@ struct StoreError: LocalizedError {
  }
  func download()async throws{
   guard let u=URL(string:url),u.scheme=="https" else{throw StoreError("Нет стабильной сборки")}
-  status="1/3 · Скачивание IPA"
-  defer{status=""}
-  let (tmp,res)=try await URLSession.shared.download(from:u)
+  let id=UUID()
+  let expected=digest,release=version
+  transfer=id;setStage("Загрузка UnityTok")
+  defer{transfer=nil;setStage("")}
+  let gauge=DownloadGauge{[weak self] done,total in
+   Task{@MainActor in
+    guard let self,self.transfer==id else{return}
+    self.report(done,total)
+   }
+  }
+  let (tmp,res)=try await URLSession.shared.download(from:u,delegate:gauge)
+  transfer=nil
   guard (res as? HTTPURLResponse)?.statusCode==200 else{throw StoreError("Не удалось скачать IPA")}
-  status="2/3 · Проверка файла"
-  let expected=digest
+  setStage("Проверка SHA-256")
   try await Task.detached {
    let f=try FileHandle(forReadingFrom:tmp);defer{try? f.close()}
    guard try f.read(upToCount:4)==Data([80,75,3,4]) else{throw StoreError("Загружен неверный формат")}
@@ -140,7 +171,7 @@ struct StoreError: LocalizedError {
   }.value
   let dir=Self.folder
   try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
-  let path=dir.appendingPathComponent("UnityTok-"+version+"-release.ipa")
+  let path=dir.appendingPathComponent("UnityTok-"+release+"-release.ipa")
   if FileManager.default.fileExists(atPath:path.path){_ = try FileManager.default.replaceItemAt(path,withItemAt:tmp)}
   else{try FileManager.default.moveItem(at:tmp,to:path)}
   file=path
@@ -191,7 +222,7 @@ struct Home:View{
  var version:String{m.version.isEmpty ? "Проверка…":m.version}
  var body:some View{
   ZStack{
-   Color.black.ignoresSafeArea()
+   LinearGradient(colors:[Color(white:0.083),Color(white:0.019)],startPoint:.topLeading,endPoint:.bottomTrailing).ignoresSafeArea()
    VStack(spacing:0){
     header.padding(.horizontal,16).padding(.vertical,12)
     ScrollView{
@@ -203,7 +234,7 @@ struct Home:View{
      HStack(spacing:5){
       tab(false,"Магазин","bag.fill")
       tab(true,"Настройки","gearshape.fill")
-     }.padding(6).background(Color(white:0.135),in:Capsule()).padding(.vertical,10)
+     }.padding(7).background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:30)).padding(.horizontal,16).padding(.vertical,8)
     }
    }
   }.preferredColorScheme(.dark).tint(graphite).foregroundStyle(Color.white)
@@ -216,8 +247,8 @@ struct Home:View{
  }
  func tab(_ selected:Bool,_ title:String,_ symbol:String)->some View{
   Button{withAnimation(.easeInOut(duration:0.22)){settings=selected;search=false;query=""}}label:{
-   HStack(spacing:9){Image(systemName:symbol);if settings==selected{Text(title)}}
-    .roundType(17,.heavy).padding(.horizontal,20).frame(height:50)
+   HStack(spacing:9){Image(systemName:symbol);Text(title).lineLimit(1).minimumScaleFactor(0.75)}.frame(maxWidth:.infinity)
+    .roundType(15,.heavy).frame(height:52)
     .foregroundColor(settings==selected ? ink:.white).background(settings==selected ? graphite:.clear,in:Capsule())
   }.accessibilityLabel(title)
  }
@@ -242,40 +273,71 @@ struct Home:View{
  }
  func icon(_ n:CGFloat)->some View{ProductIcon(size:n)}
  var author:some View{HStack(spacing:0){Text("mentaldev").roundType(16,.bold).foregroundStyle(LinearGradient(colors:[graphite,Color(white:0.58)],startPoint:.leading,endPoint:.trailing))}}
+ var cover:some View{
+  VStack(alignment:.leading,spacing:14){
+   HStack{
+    Label(version,systemImage:"checkmark.seal.fill").roundType(14).padding(.horizontal,14).padding(.vertical,9).background(ink,in:Capsule())
+    Spacer()
+    Image(systemName:detail ? "iphone":"arrow.up.right").roundType(19).foregroundColor(ink)
+   }
+   HStack(spacing:14){
+    icon(detail ? 74:92)
+    VStack(alignment:.leading,spacing:4){
+     Text("UnityTok").roundType(35,.heavy).minimumScaleFactor(0.65).lineLimit(1)
+     Text("mentaldev").roundType(16,.semibold)
+    }.foregroundColor(ink)
+   }.padding(.top,detail ? 6:42)
+   Text("Твоя лента, темы и управление видео.").roundType(16,.medium).foregroundColor(ink)
+  }.padding(22).frame(maxWidth:.infinity,alignment:.leading)
+   .background{
+    ZStack{
+     LinearGradient(colors:[Color(white:0.93),Color(white:0.63)],startPoint:.topLeading,endPoint:.bottomTrailing)
+     GeometryReader{geo in
+      ForEach(0..<9,id:\.self){i in
+       RoundedRectangle(cornerRadius:52).stroke(.white.opacity(0.32),lineWidth:2)
+        .frame(width:210,height:210).rotationEffect(.degrees(Double(i)*6+16))
+        .position(x:geo.size.width-20,y:12)
+      }
+     }
+    }
+   }.clipShape(RoundedRectangle(cornerRadius:36,style:.continuous))
+ }
+ var launch:some View{
+  Button{install=true}label:{
+   HStack(spacing:14){
+    Image(systemName:m.file==nil ? "arrow.down":"checkmark").roundType(21).foregroundColor(ink).frame(width:48,height:48).background(graphite,in:Circle())
+    VStack(alignment:.leading,spacing:4){
+     Text(m.file==nil ? "Установить UnityTok":"Продолжить установку").roundType(17)
+     Text(m.file==nil ? "Выбрать способ":"IPA уже загружен").roundType(14,.medium).foregroundColor(muted)
+    }
+    Spacer();Image(systemName:"chevron.right")
+   }.padding(14).background(Color(white:0.14),in:RoundedRectangle(cornerRadius:26))
+  }.disabled(m.url.isEmpty || m.busy)
+ }
+ func tile(_ symbol:String,_ title:String,_ subtitle:String)->some View{
+  VStack(alignment:.leading,spacing:5){
+   Image(systemName:symbol).roundType(22).padding(.bottom,19)
+   Text(title).roundType(17).lineLimit(1).minimumScaleFactor(0.7)
+   Text(subtitle).roundType(13,.medium).foregroundColor(muted)
+  }.card()
+ }
  @ViewBuilder var catalog:some View{
   if search{TextField("Название или автор",text:$query).textFieldStyle(.roundedBorder)}
   if query.isEmpty || "UnityTok mentaldev TikTok".localizedCaseInsensitiveContains(query){
-   Button{detail=true}label:{
-    HStack(spacing:15){
-     icon(82)
-     VStack(alignment:.leading,spacing:8){
-      HStack{Text("UnityTok").roundType(23,.heavy);Image(systemName:"checkmark.seal.fill").foregroundColor(graphite)}
-      author
-      Text("Темы, загрузки и управление видео в TikTok для iPhone.").roundType(15,.medium).foregroundColor(muted).fixedSize(horizontal:false,vertical:true)
-      HStack{Text(version).padding(.horizontal,12).padding(.vertical,5).background(.white.opacity(0.07),in:Capsule());Spacer();Image(systemName:"chevron.right")}.foregroundColor(graphite).roundType(14)
-     }
-    }.card()
+   Button{detail=true}label:{cover}.buttonStyle(.plain)
+   launch
+   HStack(spacing:10){
+    Button{detail=true;expanded=true}label:{tile("sparkles","Что нового",version)}
+    Link(destination:tg){tile("paperplane.fill","Telegram","@unitytok")}
    }.buttonStyle(.plain)
+   Link(destination:URL(string:repo+"/tree/main/src")!){
+    HStack{Image(systemName:"chevron.left.forwardslash.chevron.right");Text("Исходники UnityTok");Spacer();Image(systemName:"arrow.up.right")}.roundType(15).padding(18).foregroundColor(graphite)
+   }
   }else{Text("Ничего не найдено").card()}
-  Link(destination:tg){
-   HStack(spacing:16){
-    Image(systemName:"paperplane.fill").roundType(21).foregroundColor(ink).frame(width:52,height:52).background(graphite,in:Circle())
-    VStack(alignment:.leading,spacing:4){Text("Telegram-канал").roundType(18);Text("Новости и обновления\n@unitytok").roundType(15,.medium).foregroundColor(muted)}
-    Spacer();Image(systemName:"arrow.up.right").foregroundColor(graphite)
-   }.card(Color(white:0.135))
-  }.buttonStyle(.plain)
  }
  @ViewBuilder var product:some View{
-  HStack(spacing:18){
-   icon(96)
-   VStack(alignment:.leading,spacing:9){Text("UnityTok").roundType(29,.heavy);author;Text("Версия "+version).roundType(15).foregroundColor(muted)}
-  }.padding(.top,12)
-  Button{
-   install=true
-  }label:{
-   Label(!m.status.isEmpty ? m.status : m.file==nil ? "Установить UnityTok":"Выбрать способ установки",systemImage:m.file==nil ? "arrow.down.circle.fill":"square.and.arrow.up")
-    .roundType(18,.heavy).frame(maxWidth:.infinity,minHeight:54).foregroundColor(ink).background(graphite,in:Capsule())
-  }.disabled(m.url.isEmpty || m.busy)
+  cover
+  launch
   VStack(alignment:.leading,spacing:10){
    Text("Описание").roundType(19)
    Text("Настрой ленту TikTok под себя. Выбирай оформление, меняй скорость видео и сохраняй ролики и фотографии. Мод уже встроен в IPA. Выбери установку через AltStore Classic, свой сертификат или экспорт IPA.").roundType(16,.medium).foregroundColor(muted)
@@ -292,10 +354,10 @@ struct Home:View{
    }.roundType(15,.medium).foregroundColor(muted).frame(maxWidth:.infinity,alignment:.leading).padding(.top,6)
   }label:{Text("Что нового").roundType(19)}.card()
  }
- func title(_ text:String)->some View{Text(text).roundType(16).foregroundColor(graphite).padding(.leading,8).padding(.top,7)}
+ func title(_ text:String)->some View{Text(text.uppercased()).roundType(13,.heavy).tracking(1.6).foregroundColor(muted).padding(.leading,12).padding(.top,9)}
  func row(_ symbol:String,_ text:String,_ caption:String="")->some View{
   HStack(spacing:13){
-   Image(systemName:symbol).frame(width:43,height:43).background(.white.opacity(0.05),in:Circle())
+   Image(systemName:symbol).frame(width:46,height:46).foregroundColor(ink).background(graphite,in:RoundedRectangle(cornerRadius:17))
    VStack(alignment:.leading,spacing:3){Text(text).roundType(17);if !caption.isEmpty{Text(caption).roundType(14,.medium).foregroundColor(muted)}}
   }
  }
@@ -384,7 +446,7 @@ struct Home:View{
   title("Помощь")
   DisclosureGroup(isExpanded:$help){Text("Подпись нужна, чтобы iOS могла проверить приложение. Для Apple ID требуется AltStore Classic и AltServer. Для подписи на устройстве выбери свой .p12 и подходящий .mobileprovision.").foregroundColor(muted).padding(.top,8)}label:{row("signature","Как подписать IPA")}.card()
   title("О приложении")
-  Link(destination:URL(string:"https://github.com/mendeveloperr/UnityStore")!){row("info.circle","UnityStore 1.0.5","mentaldev · Исходный код").card()}
+  Link(destination:URL(string:"https://github.com/mendeveloperr/UnityStore")!){row("info.circle","UnityStore 1.0.6","mentaldev · Исходный код").card()}
  }
 }
 @main struct UnityStore:App{var body:some Scene{WindowGroup{Home()}}}

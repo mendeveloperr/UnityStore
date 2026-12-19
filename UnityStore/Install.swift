@@ -7,6 +7,7 @@ import Security
 
 // Serve the signed archive only on this device. The manifest contains no signing material.
 final class LocalPackage {
+ var onTransfer:((UInt64,UInt64)->Void)?
  let file:URL
  let key=UUID().uuidString.lowercased()
  let listener:NWListener
@@ -57,21 +58,23 @@ final class LocalPackage {
    let response="HTTP/1.1 "+(range.isEmpty ? "200 OK":"206 Partial Content")+"\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n"+range+"Content-Length: \(count)\r\nConnection: close\r\n\r\n"
    c.send(content:Data(response.utf8),completion:.contentProcessed{err in
     if head || err != nil{c.cancel();return}
-    self.stream(c,handle,count)
+    self.stream(c,handle,count,count)
    })
   }
  }
- func stream(_ c:NWConnection,_ f:FileHandle,_ left:UInt64){
+ func stream(_ c:NWConnection,_ f:FileHandle,_ left:UInt64,_ total:UInt64){
   guard left>0,let data=try? f.read(upToCount:Int(min(left,262144))),!data.isEmpty else{c.cancel();return}
   c.send(content:data,completion:.contentProcessed{err in
    if err != nil{c.cancel();return}
-   self.stream(c,f,left-UInt64(data.count))
+   let remaining=left-UInt64(data.count)
+    self.onTransfer?(total-remaining,total)
+    self.stream(c,f,remaining,total)
   })
  }
 }
 
 enum LocalSigner{
- static func sign(_ ipa:URL,_ p12:Data,_ profile:Data,_ password:String)throws->(URL,String){
+ static func sign(_ ipa:URL,_ p12:Data,_ profile:Data,_ password:String,_ stage:@escaping (String)->Void)throws->(URL,String){
   let fm=FileManager.default
   var imported:CFArray?
   let options=[kSecImportExportPassphrase as String:password]
@@ -102,12 +105,15 @@ enum LocalSigner{
    guard entry.type != .symlink,!entry.path.hasPrefix("/"),!entry.path.split(separator:"/").contains(".."),entry.uncompressedSize<3000000000-total else{throw StoreError("Неподдерживаемая структура IPA.")}
    total+=entry.uncompressedSize
   }
+  stage("Распаковка IPA")
   try fm.unzipItem(at:ipa,to:extracted)
   let payload=extracted.appendingPathComponent("Payload")
   let app=payload.appendingPathComponent("TikTok.app")
   guard fm.fileExists(atPath:app.appendingPathComponent("Info.plist").path) else{throw StoreError("Нет TikTok.app в архиве.")}
+  stage("Подпись приложения")
   guard Zsign.sign(appPath:app.path,provisionPath:prov.path,p12Path:key.path,p12Password:password,customIdentifier:bid,completion:{_ in}) else{throw StoreError("Не удалось подписать приложение. Проверь профиль и сертификат.")}
   let signed=dir.appendingPathComponent("signed.ipa")
+  stage("Упаковка IPA")
   try fm.zipItem(at:payload,to:signed,shouldKeepParent:true,compressionMethod:.deflate)
   let path=ipa.deletingLastPathComponent().appendingPathComponent("UnityTok-signed.ipa")
   if fm.fileExists(atPath:path.path){_ = try fm.replaceItemAt(path,withItemAt:signed)}
@@ -130,9 +136,11 @@ struct InstallView:View{
  @State private var shareURL:URL?
  @State private var package:LocalPackage?
  @State private var bundle=""
+ @State private var sent:Double?
+ @State private var job:UUID?
  @State private var mode=0
  func method(_ id:Int,_ symbol:String,_ title:String)->some View{
-  Button{withAnimation(.easeInOut(duration:0.18)){mode=id;status=""}}label:{
+  Button{withAnimation(.easeInOut(duration:0.18)){mode=id;status="";sent=nil;job=nil}}label:{
    VStack(spacing:8){
     Image(systemName:symbol).roundType(21)
     Text(title).roundType(13).lineLimit(1).minimumScaleFactor(0.7)
@@ -157,6 +165,20 @@ struct InstallView:View{
     }
     Text("Подпись и установка").roundType(25,.heavy)
     HStack(spacing:8){method(0,"apple.logo","Apple ID");method(1,"checkmark.seal","Сертификат");method(2,"square.and.arrow.up","Файл")}
+    if working || !status.isEmpty{
+     VStack(alignment:.leading,spacing:12){
+      let progress=model.fraction ?? sent
+      HStack{
+       Text(model.status.isEmpty ? status:model.status).roundType(15)
+       Spacer()
+       if let value=progress{Text(value,format:.percent.precision(.fractionLength(0))).monospacedDigit().roundType(16)}
+      }
+      if let value=progress{
+       ProgressView(value:value).tint(graphite).scaleEffect(x:1,y:2).animation(.linear(duration:0.16),value:value)
+      }else if working{ProgressView().progressViewStyle(.linear).tint(graphite)}
+      if !model.amount.isEmpty{Text(model.amount).foregroundColor(muted).roundType(13)}
+     }.card()
+    }
     VStack(alignment:.leading,spacing:16){
      if mode==0{
       Text("Через AltStore Classic").roundType(20)
@@ -170,9 +192,6 @@ struct InstallView:View{
       action("Поделиться IPA","square.and.arrow.up"){prepare(false)}
      }
     }.roundType(15,.medium).card()
-    if working || !status.isEmpty{
-     HStack{if working{ProgressView()};Text(working && !model.status.isEmpty ? model.status:status).roundType(15)}.card()
-    }
    }.padding(18).disabled(working)
   }.background(Color.black.ignoresSafeArea()).preferredColorScheme(.dark).tint(graphite).foregroundColor(.white)
    .interactiveDismissDisabled(working)
@@ -249,7 +268,7 @@ struct InstallView:View{
   UIApplication.shared.open(u,options:[:]){ok in if !ok{status="Установи AltStore Classic и настрой AltServer или передай IPA через вкладку «Файл»."}}
  }
  func prepare(_ sign:Bool){
-  working=true;status="Подготовка IPA"
+  sent=nil;working=true;status="Подготовка IPA"
   Task{
    defer{working=false}
    do{
@@ -258,7 +277,9 @@ struct InstallView:View{
     if sign,let key,let profile{
      status="Подпись и упаковка. Не закрывай UnityStore."
      let secret=password;password=""
-     let result=try await Task.detached{try LocalSigner.sign(file,key,profile,secret)}.value
+     let result=try await Task.detached{try LocalSigner.sign(file,key,profile,secret){label in
+      DispatchQueue.main.async{if working{status=label}}
+     }}.value
      signed=result.0;bundle=result.1;self.key=nil;self.profile=nil;status="IPA подписан"
     }else{shareURL=file;status="";sharing=true}
    }catch{status=error.localizedDescription}
@@ -267,6 +288,16 @@ struct InstallView:View{
  func install(_ file:URL){
   do{
    let server=try LocalPackage(file);package=server
+   let id=UUID();job=id;sent=nil;status="Ожидание подтверждения iOS"
+   server.onTransfer={bytes,total in
+    DispatchQueue.main.async{
+     guard job==id else{return}
+     let ratio=Double(bytes)/Double(total)
+     if let last=sent,ratio<last+0.005 && ratio<1{return}
+     sent=ratio
+     status=bytes==total ? "Файл передан. Проверь установку на экране «Домой».":"Передача файла в iOS"
+    }
+   }
    server.start(bundle:bundle){url in DispatchQueue.main.async{
     guard let url else{status="Не удалось открыть локальный порт.";return}
     UIApplication.shared.open(url,options:[:]){ok in status=ok ? "Подтверди установку в iOS. Если система отклонит установку, сохрани подписанный IPA.":"iOS не открыла установщик. Сохрани подписанный IPA."}
