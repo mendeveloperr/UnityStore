@@ -24,8 +24,14 @@ export class Store extends DurableObject{
  const latest=async()=>await db.get("latest")||{version:"1.1.7",build:200,url:"https://github.com/mendeveloperr/UnityTok-Source/releases/download/v1.1.7/UnityTok-1.1.7-release.ipa",sha:"sha256:46093b356626c1b799af83bea0c6b94200654fda71c3c8fd0e4a54c8e0a85a37"};
  const stable=async()=>{
   const manual=await latest();
+  const choose=item=>{
+   if(!item)return manual;
+   const a=item.version.split(".").map(Number),b=manual.version.split(".").map(Number);
+   for(let i=0;i<3;i++)if(a[i]!==b[i])return a[i]>b[i]?item:manual;
+   return manual.url===item.url?{...manual,sha:item.sha||manual.sha}:manual;
+  };
   const cached=await db.get("cache");
-  if(cached && cached.until>Date.now())return json(manual.build>=cached.item.build?manual:cached.item);
+  if(cached && cached.until>Date.now())return json(choose(cached.item));
   try{
    const release=await (await fetch("https://api.github.com/repos/mendeveloperr/UnityTok-Source/releases/latest",{headers:{"User-Agent":"UnityStore"}})).json();
    const v=release.tag_name?.replace(/^v/,"");
@@ -33,11 +39,11 @@ export class Store extends DurableObject{
    if(asset && !release.prerelease && /^\d+\.\d+\.\d+$/.test(v)){
     const parts=v.split(".").map(Number);
     const item={version:v,build:200+((parts[0]*100+parts[1]*10+parts[2])-117)*10,url:asset.browser_download_url,sha:asset.digest||""};
-    await db.put("cache",{item,until:Date.now()+300000});
-    if(item.build>manual.build)return json(item);
+    await db.put("cache",{item,until:Date.now()+90000});
+    return json(choose(item));
    }
   }catch{}
-  return json(cached && cached.item.build>manual.build?cached.item:manual);
+  return json(choose(cached?.item));
  }
  if(path==="/latest")return stable();
  const b=await r.json().catch(()=>null);
@@ -98,6 +104,7 @@ export class Store extends DurableObject{
    "Бан закрывает вход через бота и доступ к аккаунту в UnityStore. Публичные скачивания остаются доступны."
   ].join("\n\n");
   const releaseGuide=[
+   "Чтобы бот выдавал сам IPA, пришли файл UnityTok-1.1.7-release.ipa с подписью <code>/ipa 1.1.7</code>. Подставь номер текущего стабильного релиза. Пока файла нет, бот выдаёт ссылку.",
    "<b>Стабильная версия</b>",
    '1. Открой <a href="https://github.com/mendeveloperr/UnityTok-Source/releases/new">новый релиз GitHub</a>. Для примера 1.1.8 укажи тег <code>v1.1.8</code> и прикрепи <code>UnityTok-1.1.8-release.ipa</code>.',
    "2. Опубликуй как Latest без отметки Pre-release. UnityStore проверяет GitHub автоматически. Подожди до пяти минут и нажми «Настройки → Проверить сейчас».",
