@@ -22,7 +22,7 @@ export class Store extends DurableObject{
  async fetch(r){
  const db=this.ctx.storage, path=new URL(r.url).pathname;
  const latest=async()=>await db.get("latest")||{version:"1.1.7",build:200,url:"https://github.com/mendeveloperr/UnityTok-Source/releases/download/v1.1.7/UnityTok-1.1.7-release.ipa",sha:"sha256:46093b356626c1b799af83bea0c6b94200654fda71c3c8fd0e4a54c8e0a85a37"};
- if(path==="/latest"){
+ const stable=async()=>{
   const manual=await latest();
   const cached=await db.get("cache");
   if(cached && cached.until>Date.now())return json(manual.build>=cached.item.build?manual:cached.item);
@@ -39,6 +39,7 @@ export class Store extends DurableObject{
   }catch{}
   return json(cached && cached.item.build>manual.build?cached.item:manual);
  }
+ if(path==="/latest")return stable();
  const b=await r.json().catch(()=>null);
  if(!b||typeof b!=="object")return json({},400);
  const publish=async(build,version,url)=>{
@@ -57,6 +58,26 @@ export class Store extends DurableObject{
    const resp=await fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/sendMessage",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
    return json({},resp.ok?200:502);
   };
+  if((cmd==="/start" && id==="ipa")||cmd==="/ipa"){
+   const release=await (await stable()).json();
+   const key="telegram:ipa:"+release.version;
+   if(m.document){
+    if(!admin)return json({});
+    if(cmd!=="/ipa"||id!==release.version||m.document.file_name!=="UnityTok-"+id+"-release.ipa"||!m.document.file_id)
+     return say("Отправь документ UnityTok-"+release.version+"-release.ipa с подписью <code>/ipa "+release.version+"</code>.");
+    await db.put(key,{file:m.document.file_id,url:release.url});
+    return say("Файл UnityTok "+release.version+" готов к выдаче.");
+   }
+   const item=await db.get(key);
+   if(item?.url===release.url && item.file){
+    const sent=await fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/sendDocument",{
+     method:"POST",headers:{"Content-Type":"application/json"},
+     body:JSON.stringify({chat_id:uid,document:item.file,caption:"UnityTok "+release.version+" · Стабильная версия\nСохрани IPA в «Файлы» и подпиши перед установкой."})
+    }).catch(()=>null);
+    if(sent?.ok)return json({});
+   }
+   return say("UnityTok "+release.version+" · Файл доступен по ссылке.",[[{text:"Скачать IPA",url:release.url}]]);
+  }
   if(cmd==="/start" && !id){
    return say("<b>UnityStore</b>   ·   Вход через Telegram\n\nОткрой <b>Настройки → Аккаунт</b> в UnityStore. Запроси код и вставь его в поле входа.",[[{text:"Получить код",url:"https://t.me/unitytokbot?start=login"}]]);
   }

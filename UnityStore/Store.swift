@@ -353,6 +353,13 @@ struct Home:View{
    .sheet(isPresented:$show){if let url=m.file{Share(file:url)}}
    .onAppear{m.run{try await m.refresh()}}
    .onChange(of:phase){p in if p == .active && auto && !m.signingIn{m.run{try await m.refresh()}}}
+   .task(id:auto && phase == .active){
+    guard auto && phase == .active else{return}
+    while !Task.isCancelled{
+     do{try await Task.sleep(nanoseconds:120_000_000_000)}catch{return}
+     if !install && !m.busy && !m.signingIn && m.status.isEmpty{try? await m.refresh()}
+    }
+   }
    .onOpenURL{url in if url.host=="update"{navigate(.product);m.run{try await m.refresh()}}}
  }
  func tab(_ selected:Bool,_ title:String,_ symbol:String)->some View{
@@ -588,7 +595,7 @@ struct Home:View{
   Button{install=true}label:{row("signature","Подпись и установка","Apple ID, сертификат или IPA").card()}.disabled(m.busy).arrive(1)
   title("Обновления")
   VStack(alignment:.leading,spacing:16){
-   Toggle(isOn:$auto){row("bell.fill","Автопроверка","При возврате в магазин")}.tint(graphite)
+   Toggle(isOn:$auto){row("bell.fill","Автопроверка","При открытии и каждые 2 минуты в магазине")}.tint(graphite)
    Divider()
    Button{m.run{try await m.refresh();m.error="Доступна версия "+version}}label:{row("arrow.clockwise","Проверить сейчас")}.disabled(m.busy)
   }.card().arrive(2)

@@ -146,6 +146,7 @@ struct InstallView:View{
  @State private var sent:Double?
  @State private var job:UUID?
  @State private var mode=0
+ @State private var instructions=false
  func method(_ id:Int,_ symbol:String,_ title:String)->some View{
   Button{withAnimation(motion){mode=id;status="";sent=nil;job=nil}}label:{
    VStack(spacing:8){
@@ -175,7 +176,7 @@ struct InstallView:View{
      Button{dismiss()}label:{Image(systemName:"xmark").frame(width:44,height:44).background(panel,in:Circle())}.accessibilityLabel("Закрыть")
     }.arrive(0)
     Text("Подпись и установка").roundType(25,.heavy).arrive(1)
-    HStack(spacing:8){method(0,"apple.logo","Apple ID");method(1,"checkmark.seal","Сертификат");method(2,"square.and.arrow.up","Файл")}.padding(5).background(panel,in:RoundedRectangle(cornerRadius:26)).arrive(1)
+    HStack(spacing:8){method(0,"apple.logo","Apple ID");method(1,"checkmark.seal","Сертификат");method(2,"square.and.arrow.up","Файл");method(3,"paperplane.fill","Telegram")}.padding(5).background(panel,in:RoundedRectangle(cornerRadius:26)).arrive(1)
     if working || !status.isEmpty{
      VStack(alignment:.leading,spacing:12){
       let progress=model.fraction ?? sent
@@ -194,9 +195,28 @@ struct InstallView:View{
       Text("Через AltStore Classic").roundType(20)
       Text("AltStore Classic использует Apple ID для подписи приложения на твоём устройстве. Установи AltServer на компьютер и подключи iPhone.")
       Label("UnityStore не получает пароль Apple ID. Вводи его только в проверенной версии AltStore или AltServer.",systemImage:"lock.shield").foregroundColor(muted)
-      Link("Как настроить AltServer ↗",destination:URL(string:"https://faq.altstore.io/altstore-classic/altserver")!)
+      DisclosureGroup(isExpanded:$instructions.animation(motion)){
+       VStack(alignment:.leading,spacing:15){
+        guide(1,"Установи AltServer на компьютер. На Windows также понадобится iTunes. Выбери инструкцию для своей системы.")
+        HStack(spacing:8){
+         guideLink("Windows","windows")
+         guideLink("macOS","macos")
+        }
+        guide(2,"Подключи разблокированный iPhone по USB и подтверди доверие к компьютеру. Для работы по Wi-Fi включи синхронизацию в Finder или iTunes.")
+        guide(3,"В меню AltServer выбери Install AltStore и свой iPhone. Введи Apple ID в AltServer для подписи AltStore Classic.")
+        guide(4,"Открой «Настройки → Основные → VPN и управление устройством». Проверь профиль своей учётной записи и подтверди доверие. Если iOS требует режим разработчика, включи его в разделе «Конфиденциальность и безопасность» и перезагрузи iPhone.")
+        guide(5,"Оставь AltServer запущенным. Вернись сюда и нажми «Открыть в AltStore Classic». Подтверди установку UnityTok. Если ссылка не открывается, сохрани IPA во вкладке «Файл» и выбери его через «+» на вкладке My Apps в AltStore.")
+        guide(6,"Следи за сроком действия подписи в My Apps. Обновляй её через Refresh All при доступном AltServer.")
+       }.padding(.top,14)
+      }label:{Label("Как установить через Apple ID",systemImage:"book.fill").roundType(16)}
       action("Открыть в AltStore Classic","arrow.up.right"){altstore()}
-     }else if mode==1{certificate}else{
+     }else if mode==1{certificate}else if mode==3{
+      Text("Получить IPA через Telegram").roundType(20)
+      Text("Если загрузка в магазине прервалась, открой @unitytokbot и нажми «Запустить». Сохрани файл UnityTok в «Файлы» и подпиши его перед установкой.").foregroundColor(muted)
+      Link(destination:URL(string:"https://t.me/unitytokbot?start=ipa")!){
+       Label("Получить IPA",systemImage:"paperplane.fill").roundType(16).frame(maxWidth:.infinity,minHeight:52).foregroundColor(ink).background(graphite,in:Capsule())
+      }
+     }else{
       Text("Экспорт IPA").roundType(20)
       Text("Сохрани IPA в «Файлы» или отправь в приложение для подписи.").foregroundColor(muted)
       action("Поделиться IPA","square.and.arrow.up"){prepare(false)}
@@ -275,6 +295,17 @@ struct InstallView:View{
    }
   }
  }
+ func guide(_ number:Int,_ text:String)->some View{
+  HStack(alignment:.top,spacing:10){
+   Text(String(number)).roundType(14).foregroundColor(ink).frame(width:26,height:26).background(graphite,in:Circle())
+   Text(text).roundType(15,.medium).fixedSize(horizontal:false,vertical:true)
+  }
+ }
+ func guideLink(_ label:String,_ platform:String)->some View{
+  Link(destination:URL(string:"https://faq.altstore.io/altstore-classic/how-to-install-altstore-"+platform)!){
+   Label(label,systemImage:"arrow.up.right").roundType(14).frame(maxWidth:.infinity,minHeight:44).background(.white.opacity(0.08),in:Capsule())
+  }
+ }
  func altstore(){
   var c=URLComponents(string:"altstore-classic://install")
   var q=[URLQueryItem(name:"url",value:model.url)]
@@ -346,11 +377,21 @@ struct StoreWave:View {
  var body:some View {
   TimelineView(.animation(minimumInterval:1.0/30,paused:reduced || value==1)){frame in
    Canvas{context,size in
-    let time=reduced ? 0:frame.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy:20)
+    paint(&context,size,frame.date)
+   }
+  }.frame(height:22).accessibilityLabel("Прогресс").accessibilityValue(progressLabel)
+ }
+ private var progressLabel:String{
+  guard let value else{return "В процессе"}
+  return String(Int(value*100))+"%"
+ }
+ private func paint(_ context:inout GraphicsContext,_ size:CGSize,_ date:Date){
+    let time=reduced ? 0:date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy:20)
     let mid=size.height/2
     let w=max(1,size.width-6)
     let length=w*CGFloat(max(0,min(1,value ?? 0.32)))
-    let start:CGFloat=value==nil ? (w-length)*CGFloat((1-cos(time*Double.pi))/2):0
+    let oscillation=CGFloat((1.0-cos(time*Double.pi))*0.5)
+    let start:CGFloat=value==nil ? (w-length)*oscillation:0
     var line=Path()
     line.move(to:CGPoint(x:3,y:mid));line.addLine(to:CGPoint(x:w+3,y:mid))
     context.stroke(line,with:.color(.white.opacity(0.13)),style:StrokeStyle(lineWidth:4,lineCap:.round))
@@ -358,13 +399,13 @@ struct StoreWave:View {
     for i in 0...max(1,Int(ceil(length))){
      let x=min(CGFloat(i),length)
      let amplitude=min(5,min(x,length-x)*0.7)
-     let y=mid+amplitude*CGFloat(sin(Double(x)*Double.pi/12-time*Double.pi*2))
+     let angle=Double(x)*0.261799388-time*6.283185307
+     let y:CGFloat=mid+amplitude*CGFloat(sin(angle))
      let point=CGPoint(x:start+x+3,y:y)
      if i==0{wave.move(to:point)}else{wave.addLine(to:point)}
     }
     context.stroke(wave,with:.color(graphite),style:StrokeStyle(lineWidth:4,lineCap:.round,lineJoin:.round))
-    context.fill(Path(ellipseIn:CGRect(x:start+length,y:mid-3,width:6,height:6)),with:.color(.white))
-   }
-  }.frame(height:22).accessibilityLabel("Прогресс").accessibilityValue(value.map{String(Int($0*100))+"%"} ?? "В процессе")
+    let dot=CGRect(x:start+length,y:mid-3,width:6,height:6)
+    context.fill(Path(ellipseIn:dot),with:.color(.white))
  }
 }
