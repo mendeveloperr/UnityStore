@@ -86,7 +86,8 @@ export class Store extends DurableObject{
   }
   if(cmd==="/start" && !id){
    const menu=[
-    "<b>UnityStore</b> · Главное меню",
+    "<b>UnityBot</b> · Главное меню",
+    "",
     "<b>Получить код</b> — пришлю одноразовый код для привязки Telegram. Введи его в UnityStore в разделе «Настройки → Аккаунт».",
     "<b>Получить IPA</b> — отправлю последнюю стабильную версию UnityTok или прямую ссылку на скачивание.",
     "",
