@@ -316,12 +316,10 @@ struct Home:View{
    .zIndex(Double(destination.rawValue)+1)
  }
  @State var account=false
- @State var show=false
  @State var install=false
  @State var expanded=true
  @State var help=false
  @State private var publishOpen=false
- @State private var manualOpen=false
  @AppStorage("store.auto") var auto=true
  @Environment(\.scenePhase) var phase
  var version:String{m.version.isEmpty ? "Проверка…":m.version}
@@ -350,7 +348,6 @@ struct Home:View{
   }.buttonStyle(ElasticButton()).preferredColorScheme(.dark).tint(graphite).foregroundStyle(Color.white)
    .alert("UnityStore",isPresented:Binding(get:{!m.error.isEmpty},set:{if !$0{m.error=""}})){Button("ОК"){m.error=""}}message:{Text(m.error)}
    .sheet(isPresented:$install){InstallView(model:m).preferredColorScheme(.dark)}
-   .sheet(isPresented:$show){if let url=m.file{Share(file:url)}}
    .onAppear{m.run{try await m.refresh()}}
    .onChange(of:phase){p in if p == .active && auto && !m.signingIn{m.run{try await m.refresh()}}}
    .task(id:auto && phase == .active){
@@ -468,21 +465,6 @@ struct Home:View{
  @ViewBuilder var product:some View{
   cover.arrive(0)
   launch.arrive(1)
-  DisclosureGroup(isExpanded:$manualOpen.animation(motion)){
-   VStack(alignment:.leading,spacing:14){
-    Text("Скачай стабильный IPA в магазин, чтобы подписать или сохранить его позже.").roundType(15,.medium).foregroundColor(muted)
-    Button{m.run{try await m.download()}}label:{
-     Label(m.file==nil ? "Скачать IPA":"Скачать заново",systemImage:"arrow.down.circle.fill").roundType(16).frame(maxWidth:.infinity,minHeight:50).foregroundColor(ink).background(graphite,in:Capsule())
-    }.disabled(m.busy || m.url.isEmpty)
-    if m.file != nil{Button("Сохранить в «Файлы»"){show=true}}
-   }.padding(.top,14)
-  }label:{row("arrow.down.doc","Загрузка вручную",m.file==nil ? version:"Файл готов")}.card()
-  if !m.status.isEmpty{
-   VStack(alignment:.leading,spacing:10){
-    Text(m.status+"  "+m.amount).roundType(15)
-    StoreWave(value:m.fraction)
-   }.card()
-  }
   if m.admin{publisher}
   ReviewPanel(model:m)
   VStack(alignment:.leading,spacing:10){
@@ -606,7 +588,7 @@ struct Home:View{
   title("Помощь")
   DisclosureGroup(isExpanded:$help.animation(motion)){Text("Подпись нужна, чтобы iOS могла проверить приложение. Для Apple ID требуется AltStore Classic и AltServer. Для подписи на устройстве выбери свой .p12 и подходящий .mobileprovision.").foregroundColor(muted).padding(.top,8)}label:{row("signature","Как подписать IPA")}.card()
   title("О приложении")
-  Link(destination:URL(string:"https://github.com/mendeveloperr/UnityStore")!){row("info.circle","UnityStore 1.0.9","mentaldev · Исходный код").card()}
+  Link(destination:URL(string:"https://github.com/mendeveloperr/UnityStore")!){row("info.circle","UnityStore 1.0.10","mentaldev · Исходный код").card()}
  }
 }
 @main struct UnityStore:App{var body:some Scene{WindowGroup{Home()}}}

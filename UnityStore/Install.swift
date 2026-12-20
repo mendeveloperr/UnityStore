@@ -176,7 +176,7 @@ struct InstallView:View{
      Button{dismiss()}label:{Image(systemName:"xmark").frame(width:44,height:44).background(panel,in:Circle())}.accessibilityLabel("Закрыть")
     }.arrive(0)
     Text("Подпись и установка").roundType(25,.heavy).arrive(1)
-    HStack(spacing:8){method(0,"apple.logo","Apple ID");method(1,"checkmark.seal","Сертификат");method(2,"square.and.arrow.up","Файл");method(3,"paperplane.fill","Telegram")}.padding(5).background(panel,in:RoundedRectangle(cornerRadius:26)).arrive(1)
+    HStack(spacing:8){method(0,"apple.logo","Apple ID");method(1,"checkmark.seal","Сертификат");method(2,"square.and.arrow.up","Файл")}.padding(5).background(panel,in:RoundedRectangle(cornerRadius:26)).arrive(1)
     if working || !status.isEmpty{
      VStack(alignment:.leading,spacing:12){
       let progress=model.fraction ?? sent
@@ -210,16 +210,18 @@ struct InstallView:View{
        }.padding(.top,14)
       }label:{Label("Как установить через Apple ID",systemImage:"book.fill").roundType(16)}
       action("Открыть в AltStore Classic","arrow.up.right"){altstore()}
-     }else if mode==1{certificate}else if mode==3{
-      Text("Получить IPA через Telegram").roundType(20)
-      Text("Если загрузка в магазине прервалась, открой @unitytokbot и нажми «Запустить». Сохрани файл UnityTok в «Файлы» и подпиши его перед установкой.").foregroundColor(muted)
-      Link(destination:URL(string:"https://t.me/unitytokbot?start=ipa")!){
-       Label("Получить IPA",systemImage:"paperplane.fill").roundType(16).frame(maxWidth:.infinity,minHeight:52).foregroundColor(ink).background(graphite,in:Capsule())
-      }
-     }else{
+     }else if mode==1{certificate}else{
       Text("Экспорт IPA").roundType(20)
       Text("Сохрани IPA в «Файлы» или отправь в приложение для подписи.").foregroundColor(muted)
       action("Поделиться IPA","square.and.arrow.up"){prepare(false)}
+      Divider()
+      Text("Если загрузка прервалась, бот пришлёт IPA или прямую ссылку на стабильную версию.").foregroundColor(muted)
+      Link(destination:URL(string:"https://t.me/unitytokbot?start=ipa")!){
+       Label("Получить IPA через Telegram",systemImage:"paperplane.fill")
+        .roundType(15).multilineTextAlignment(.center).padding(.horizontal,12)
+        .frame(maxWidth:.infinity,minHeight:52).foregroundColor(graphite)
+        .overlay(Capsule().stroke(graphite.opacity(0.55)))
+      }
      }
      }.roundType(15,.medium).card().id(mode)
       .transition(StoreMotion.page(reduced,leading:mode==0)).zIndex(Double(mode)+1)
