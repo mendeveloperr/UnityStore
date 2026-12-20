@@ -93,16 +93,17 @@ export class Store extends DurableObject{
      }
     }catch{}
    }
+   const tokButton={text:"Последняя версия UnityTok",url:"https://github.com/mendeveloperr/UnityTok-Source/releases/latest"};
    const storeButton={text:"Скачать UnityStore"+(store?" "+store.version:""),url:store?.url||storeRoot+"/latest"};
    const item=await db.get(key);
    if(item?.url===release.url && item.file){
     const sent=await fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/sendDocument",{
      method:"POST",headers:{"Content-Type":"application/json"},
-     body:JSON.stringify({chat_id:uid,document:item.file,reply_markup:{inline_keyboard:[[storeButton]]},caption:"UnityTok "+release.version+" · Стабильная версия\nСохрани IPA в «Файлы» и подпиши перед установкой."})
+     body:JSON.stringify({chat_id:uid,document:item.file,reply_markup:{inline_keyboard:[[tokButton],[storeButton]]},caption:"UnityTok "+release.version+" · Стабильная версия\nСохрани IPA в «Файлы» и подпиши перед установкой."})
     }).catch(()=>null);
     if(sent?.ok)return json({});
    }
-   return say("<b>UnityBot</b> · Скачать IPA\n\nВыбери приложение. Для установки IPA потребуется подпись.",[[{text:"Скачать UnityTok "+release.version,url:release.url}],[storeButton]]);
+   return say("<b>UnityBot</b> · Скачать IPA\n\nВыбери приложение. Для установки IPA потребуется подпись.",[[tokButton],[storeButton]]);
   }
   if(cmd==="/start" && !id){
    const menu=[
