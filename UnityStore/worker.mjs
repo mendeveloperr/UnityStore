@@ -89,9 +89,10 @@ export class Store extends DurableObject{
     "<b>UnityStore</b> · Главное меню",
     "<b>Получить код</b> — пришлю одноразовый код для привязки Telegram. Введи его в UnityStore в разделе «Настройки → Аккаунт».",
     "<b>Получить IPA</b> — отправлю последнюю стабильную версию UnityTok или прямую ссылку на скачивание.",
+    "",
     "<b>Канал UnityTok</b> — новости и анонсы обновлений.",
     "<b>Сурсы UnityTok</b> — исходный код мода на GitHub."
-   ].join("\n\n");
+   ].join("\n");
    return say(menu,[[{text:"Получить код",url:"https://t.me/unitytokbot?start=login"},{text:"Получить IPA",url:"https://t.me/unitytokbot?start=ipa"}]]);
   }
   if(cmd==="/start"||cmd==="/login"){
