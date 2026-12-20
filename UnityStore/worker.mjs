@@ -85,7 +85,14 @@ export class Store extends DurableObject{
    return say("UnityTok "+release.version+" · Файл доступен по ссылке.",[[{text:"Скачать IPA",url:release.url}]]);
   }
   if(cmd==="/start" && !id){
-   return say("<b>UnityStore</b>   ·   Вход через Telegram\n\nОткрой <b>Настройки → Аккаунт</b> в UnityStore. Запроси код и вставь его в поле входа.",[[{text:"Получить код",url:"https://t.me/unitytokbot?start=login"},{text:"Получить IPA",url:"https://t.me/unitytokbot?start=ipa"}]]);
+   const menu=[
+    "<b>UnityStore</b> · Главное меню",
+    "<b>Получить код</b> — пришлю одноразовый код для привязки Telegram. Введи его в UnityStore в разделе «Настройки → Аккаунт».",
+    "<b>Получить IPA</b> — отправлю последнюю стабильную версию UnityTok или прямую ссылку на скачивание.",
+    "<b>Канал UnityTok</b> — новости и анонсы обновлений.",
+    "<b>Сурсы UnityTok</b> — исходный код мода на GitHub."
+   ].join("\n\n");
+   return say(menu,[[{text:"Получить код",url:"https://t.me/unitytokbot?start=login"},{text:"Получить IPA",url:"https://t.me/unitytokbot?start=ipa"}]]);
   }
   if(cmd==="/start"||cmd==="/login"){
    await db.put("author:"+uid,{name:[m.from.first_name,m.from.last_name].filter(Boolean).join(" ").slice(0,80)||"Участник",username:m.from.username||""});
