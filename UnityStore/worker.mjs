@@ -74,22 +74,42 @@ export class Store extends DurableObject{
     await db.put(key,{file:m.document.file_id,url:release.url});
     return say("Файл UnityTok "+release.version+" готов к выдаче.");
    }
+   const storeRoot="https://github.com/mendeveloperr/UnityStore/releases";
+   const cached=await db.get("store:stable");
+   let store=cached;
+   if(!cached || cached.until<=Date.now()){
+    try{
+     const response=await fetch("https://api.github.com/repos/mendeveloperr/UnityStore/releases/latest",{
+      headers:{"User-Agent":"UnityStore"},signal:AbortSignal.timeout(4000)
+     });
+     const entry=await response.json();
+     const version=entry.tag_name?.replace(/^v/,"");
+     if(!entry.draft && !entry.prerelease && /^\d+\.\d+\.\d+$/.test(version)){
+      const file=entry.assets?.find(a=>a.name==="UnityStore-"+version+"-release.ipa"||a.name==="UnityStore-"+version+".ipa");
+      if(file && file.browser_download_url===storeRoot+"/download/"+entry.tag_name+"/"+file.name){
+       store={version,url:file.browser_download_url,until:Date.now()+90000};
+       await db.put("store:stable",store);
+      }
+     }
+    }catch{}
+   }
+   const storeButton={text:"Скачать UnityStore"+(store?" "+store.version:""),url:store?.url||storeRoot+"/latest"};
    const item=await db.get(key);
    if(item?.url===release.url && item.file){
     const sent=await fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/sendDocument",{
      method:"POST",headers:{"Content-Type":"application/json"},
-     body:JSON.stringify({chat_id:uid,document:item.file,caption:"UnityTok "+release.version+" · Стабильная версия\nСохрани IPA в «Файлы» и подпиши перед установкой."})
+     body:JSON.stringify({chat_id:uid,document:item.file,reply_markup:{inline_keyboard:[[storeButton]]},caption:"UnityTok "+release.version+" · Стабильная версия\nСохрани IPA в «Файлы» и подпиши перед установкой."})
     }).catch(()=>null);
     if(sent?.ok)return json({});
    }
-   return say("UnityTok "+release.version+" · Файл доступен по ссылке.",[[{text:"Скачать IPA",url:release.url}]]);
+   return say("<b>UnityBot</b> · Скачать IPA\n\nВыбери приложение. Для установки IPA потребуется подпись.",[[{text:"Скачать UnityTok "+release.version,url:release.url}],[storeButton]]);
   }
   if(cmd==="/start" && !id){
    const menu=[
     "<b>UnityBot</b> · Главное меню",
     "",
     "<b>Получить код</b> — пришлю одноразовый код для привязки Telegram. Введи его в UnityStore в разделе «Настройки → Аккаунт».",
-    "<b>Получить IPA</b> — отправлю последнюю стабильную версию UnityTok или прямую ссылку на скачивание.",
+    "<b>Получить IPA</b> — выбери стабильную версию UnityTok или UnityStore для скачивания.",
     "",
     "<b>Канал UnityTok</b> — новости и анонсы обновлений.",
     "<b>Сурсы UnityTok</b> — исходный код мода на GitHub."
