@@ -13,7 +13,7 @@ export default {async fetch(r,e){
  if(path==="/telegram"){
   if(!e.HOOK || r.headers.get("X-Telegram-Bot-Api-Secret-Token")!==e.HOOK)return json({},403);
  }else if(!(await e.LIMIT.limit({key:r.headers.get("cf-connecting-ip")||"unknown"})).success)return json({},429);
- if(!["/latest","/login","/me","/profile","/publish","/telegram"].includes(path))return json({},404);
+ if(!["/latest","/login","/me","/profile","/publish","/reviews","/review","/deleteReview","/privacy","/telegram"].includes(path))return json({},404);
  if(path!=="/latest" && r.method!=="POST")return json({},405);
  if(Number(r.headers.get("content-length")||1)>32000)return json({},413);
  return e.DB.getByName("main").fetch(r);
@@ -57,20 +57,11 @@ export class Store extends DurableObject{
    const resp=await fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/sendMessage",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
    return json({},resp.ok?200:502);
   };
-  if(cmd==="/avatar"){
-   if(id==="reset"){
-    await db.delete("avatar:"+uid);
-    return say("Снова используется фото профиля Telegram.");
-   }
-   const photo=m.photo?.find(x=>x.width>=160 && x.file_size<=1048576)||m.photo?.[0];
-   if(!photo?.file_id)return say("Отправь фотографию с подписью /avatar. Для возврата к фото Telegram отправь /avatar reset.");
-   await db.put("avatar:"+uid,photo.file_id);
-   return say("В UnityStore нажми «Обновить профиль». Для отмены отправь /avatar reset.");
-  }
   if(cmd==="/start" && !id){
    return say("<b>UnityStore</b>   ·   Вход через Telegram\n\nОткрой <b>Настройки → Аккаунт</b> в UnityStore. Запроси код и вставь его в поле входа.",[[{text:"Получить код",url:"https://t.me/unitytokbot?start=login"}]]);
   }
   if(cmd==="/start"||cmd==="/login"){
+   await db.put("author:"+uid,{name:[m.from.first_name,m.from.last_name].filter(Boolean).join(" ").slice(0,80)||"Участник",username:m.from.username||""});
    const code=crypto.randomUUID().replaceAll("-","").slice(0,12);
    await db.put("otp:"+await hash(code),{uid,until:Date.now()+300000});
    await db.setAlarm(Date.now()+301000);
@@ -107,6 +98,16 @@ export class Store extends DurableObject{
   }
   return json({});
  }
+ const listReviews=async viewer=>{
+  const rows=await db.list({prefix:"review:",reverse:true,limit:100});
+  if(viewer)for(const id of await db.get("mine:"+viewer)||[]){
+   if(!rows.has(id)){const item=await db.get(id);if(item)rows.set(id,item);}
+  }
+  return json({items:[...rows].map(([id,{author,stars,text,name,username,hidden}])=>({
+    id,stars,text,name,username:hidden?"":username,mine:viewer===author
+  }))});
+ };
+ if(path==="/reviews"&&!r.headers.get("authorization"))return listReviews(null);
  let uid,token;
  if(path==="/login"){
   const key="otp:"+await hash(String(b.code).trim().toLowerCase());
@@ -121,37 +122,57 @@ export class Store extends DurableObject{
  if(await db.get("ban:"+uid))return json({},403);
  if(token)await db.put("session:"+await hash(token),{uid,until:Date.now()+2592000000});
  if(path==="/login"||path==="/me")return json({uid,admin:uid===owner,token});
- if(path==="/profile"){
-  const api=async(method,body)=>{
-   const response=await fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/"+method,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body),signal:AbortSignal.timeout(3500)});
-   return (await response.json()).result;
-  };
-  const profile={uid};
-  const [chat,photos]=await Promise.all([
-   api("getChat",{chat_id:uid}).catch(()=>null),
-   api("getUserProfilePhotos",{user_id:Number(uid),limit:1}).catch(()=>null)
-  ]);
-  profile.name=[chat?.first_name,chat?.last_name].filter(Boolean).join(" ");
-  profile.username=chat?.username||"";
-  const sizes=photos?.photos?.[0]||[];
-  const ids=new Set([await db.get("avatar:"+uid),...sizes.map(p=>p.file_id),chat?.photo?.small_file_id,chat?.photo?.big_file_id]);
-  for(const id of ids){
-   if(!id)continue;
+ if(path==="/reviews")return listReviews(uid);
+ const mine="mine:"+uid;
+ const privacy="privacy:"+uid;
+ if(path==="/privacy"){
+  if(typeof b.hidden!=="boolean")return json({},400);
+  await db.transaction(async tx=>{
+   await tx.put(privacy,b.hidden);
+   for(const key of await tx.get(mine)||[]){
+    const row=await tx.get(key);
+    if(row)await tx.put(key,{...row,hidden:b.hidden});
+   }
+  });
+  return json({hidden:b.hidden});
+ }
+ if(path==="/deleteReview"){
+  if(typeof b.id!=="string"||!/^review:[0-9]+:[a-f0-9-]{36}$/.test(b.id))return json({},400);
+  return db.transaction(async tx=>{
+   const row=await tx.get(b.id);
+   if(!row)return json({},404);
+   if(uid!==owner&&row.author!==uid)return json({},403);
+   const index="mine:"+row.author;
+   await tx.put(index,(await tx.get(index)||[]).filter(key=>key!==b.id));
+   await tx.delete(b.id);
+   return json({ok:true});
+  });
+ }
+ if(path==="/profile"||path==="/review"){
+  let identity=await db.get("author:"+uid);
+  if(!identity||path==="/profile"){
    try{
-    const file=await api("getFile",{file_id:id});
-    if(!file?.file_path || file.file_size>1048576)continue;
-    const r=await fetch("https://api.telegram.org/file/bot"+this.env.TOKEN+"/"+file.file_path,{headers:{"Accept":"image/*","Accept-Encoding":"identity"},redirect:"error",signal:AbortSignal.timeout(3500)});
-    if(!r.ok)continue;
-    const bytes=new Uint8Array(await r.arrayBuffer());
-    if(!bytes.length || bytes.length>1048576)continue;
-    let binary="";
-    for(let i=0;i<bytes.length;i+=4096)binary+=String.fromCharCode(...bytes.subarray(i,i+4096));
-    if(bytes[0]===60)continue;
-    profile.photo=btoa(binary);
-    break;
+    const reply=await fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/getChat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat_id:uid}),signal:AbortSignal.timeout(3500)});
+    const chat=(await reply.json()).result;
+    if(chat?.first_name){
+     identity={name:[chat.first_name,chat.last_name].filter(Boolean).join(" ").slice(0,80),username:chat.username||""};
+     await db.put("author:"+uid,identity);
+    }
    }catch{}
   }
-  return json(profile);
+  const {name,username}=identity||{name:"Участник",username:""};
+  if(path==="/profile")return json({uid,name,username,hidden:(await db.get(privacy))!==false});
+  const stars=b.stars,text=typeof b.text==="string"?b.text.trim():"";
+  if(!Number.isInteger(stars)||stars<1||stars>5||!text||[...text].length>500)return json({},400);
+  const id="review:"+Date.now()+":"+crypto.randomUUID();
+  return db.transaction(async tx=>{
+   const keys=await tx.get(mine)||[];
+   if(keys.length>=2)return json({},409);
+   const hidden=(await tx.get(privacy))!==false;
+   await tx.put(id,{author:uid,stars,text,name,username,hidden});
+   await tx.put(mine,[...keys,id]);
+   return json({ok:true});
+  });
  }
  if(uid!==owner)return json({},403);
  if(path==="/publish"&&await publish(Number(b.build),String(b.version||""),String(b.url||"")))return json({ok:true});

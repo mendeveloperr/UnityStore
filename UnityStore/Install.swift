@@ -8,6 +8,7 @@ import Security
 // Serve the signed archive only on this device. The manifest contains no signing material.
 final class LocalPackage {
  var onTransfer:((UInt64,UInt64)->Void)?
+ private var delivered=IndexSet()
  let file:URL
  let key=UUID().uuidString.lowercased()
  let listener:NWListener
@@ -58,17 +59,20 @@ final class LocalPackage {
    let response="HTTP/1.1 "+(range.isEmpty ? "200 OK":"206 Partial Content")+"\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n"+range+"Content-Length: \(count)\r\nConnection: close\r\n\r\n"
    c.send(content:Data(response.utf8),completion:.contentProcessed{err in
     if head || err != nil{c.cancel();return}
-    self.stream(c,handle,count,count)
+    self.stream(c,handle,count,length,start)
    })
   }
  }
- func stream(_ c:NWConnection,_ f:FileHandle,_ left:UInt64,_ total:UInt64){
+ func stream(_ c:NWConnection,_ f:FileHandle,_ left:UInt64,_ total:UInt64,_ offset:UInt64){
   guard left>0,let data=try? f.read(upToCount:Int(min(left,262144))),!data.isEmpty else{c.cancel();return}
   c.send(content:data,completion:.contentProcessed{err in
    if err != nil{c.cancel();return}
    let remaining=left-UInt64(data.count)
-    self.onTransfer?(total-remaining,total)
-    self.stream(c,f,remaining,total)
+    let next=offset+UInt64(data.count)
+    self.delivered.insert(integersIn:Int(offset)..<Int(next))
+    self.onTransfer?(UInt64(self.delivered.count),total)
+    if remaining==0{c.send(content:nil,contentContext:.finalMessage,isComplete:true,completion:.contentProcessed{_ in c.cancel()})}
+    else{self.stream(c,f,remaining,total,next)}
   })
  }
 }
@@ -180,9 +184,7 @@ struct InstallView:View{
        Spacer()
        if let value=progress{Text(value,format:.percent.precision(.fractionLength(0))).monospacedDigit().roundType(16)}
       }
-      if let value=progress{
-       ProgressView(value:value).tint(graphite).scaleEffect(x:1,y:2).animation(reduced ? nil:.linear(duration:0.16),value:value)
-      }else if working{ProgressView().progressViewStyle(.linear).tint(graphite)}
+      if working || progress != nil{StoreWave(value:progress)}
       if !model.amount.isEmpty{Text(model.amount).foregroundColor(muted).roundType(13)}
      }.card().transition(StoreMotion.enter(reduced))
     }
@@ -335,5 +337,34 @@ private struct StoreFilePicker:UIViewControllerRepresentable {
   init(_ callback:@escaping (URL?)->Void){receive=callback}
   func documentPicker(_ controller:UIDocumentPickerViewController,didPickDocumentsAt urls:[URL]){receive(urls.first)}
   func documentPickerWasCancelled(_ controller:UIDocumentPickerViewController){receive(nil)}
+ }
+}
+
+struct StoreWave:View {
+ let value:Double?
+ @Environment(\.accessibilityReduceMotion) var reduced
+ var body:some View {
+  TimelineView(.animation(minimumInterval:1.0/30,paused:reduced || value==1)){frame in
+   Canvas{context,size in
+    let time=reduced ? 0:frame.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy:20)
+    let mid=size.height/2
+    let w=max(1,size.width-6)
+    let length=w*CGFloat(max(0,min(1,value ?? 0.32)))
+    let start:CGFloat=value==nil ? (w-length)*CGFloat((1-cos(time*Double.pi))/2):0
+    var line=Path()
+    line.move(to:CGPoint(x:3,y:mid));line.addLine(to:CGPoint(x:w+3,y:mid))
+    context.stroke(line,with:.color(.white.opacity(0.13)),style:StrokeStyle(lineWidth:4,lineCap:.round))
+    var wave=Path()
+    for i in 0...max(1,Int(ceil(length))){
+     let x=min(CGFloat(i),length)
+     let amplitude=min(5,min(x,length-x)*0.7)
+     let y=mid+amplitude*CGFloat(sin(Double(x)*Double.pi/12-time*Double.pi*2))
+     let point=CGPoint(x:start+x+3,y:y)
+     if i==0{wave.move(to:point)}else{wave.addLine(to:point)}
+    }
+    context.stroke(wave,with:.color(graphite),style:StrokeStyle(lineWidth:4,lineCap:.round,lineJoin:.round))
+    context.fill(Path(ellipseIn:CGRect(x:start+length,y:mid-3,width:6,height:6)),with:.color(.white))
+   }
+  }.frame(height:22).accessibilityLabel("Прогресс").accessibilityValue(value.map{String(Int($0*100))+"%"} ?? "В процессе")
  }
 }

@@ -27,14 +27,41 @@ struct StoreError: LocalizedError {
   SecItemAdd(q as CFDictionary,nil)
  }
 }
-final class DownloadGauge:NSObject,URLSessionTaskDelegate,@unchecked Sendable{
- private var observation:NSKeyValueObservation?
+final class DownloadGauge:NSObject,URLSessionDownloadDelegate,@unchecked Sendable{
  let notify:(Int64,Int64)->Void
+ private var continuation:CheckedContinuation<URL,Error>?
  init(_ notify:@escaping (Int64,Int64)->Void){self.notify=notify}
- func urlSession(_ session:URLSession,didCreateTask task:URLSessionTask){
-  observation=task.progress.observe(\.completedUnitCount,options:[.initial,.new]){[weak self] value,_ in
-   self?.notify(value.completedUnitCount,value.totalUnitCount)
+ func fetch(_ url:URL)async throws->URL{
+  try await withCheckedThrowingContinuation{result in
+   continuation=result
+   let configuration=URLSessionConfiguration.ephemeral
+   configuration.timeoutIntervalForRequest=60
+   configuration.timeoutIntervalForResource=3600
+   let session=URLSession(configuration:configuration,delegate:self,delegateQueue:nil)
+   let task=session.downloadTask(with:url)
+   task.resume()
+   session.finishTasksAndInvalidate()
   }
+ }
+ func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didWriteData bytesWritten:Int64,totalBytesWritten:Int64,totalBytesExpectedToWrite:Int64){
+  notify(totalBytesWritten,totalBytesExpectedToWrite)
+ }
+ func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didFinishDownloadingTo location:URL){
+  guard let result=continuation else{return}
+  continuation=nil
+  do{
+   let code=(downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+   guard code==200 else{throw StoreError("Сервер загрузки вернул HTTP "+String(code))}
+   let length=try location.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+   let expected=downloadTask.countOfBytesExpectedToReceive
+   guard length>1024,expected<=0 || Int64(length)==expected else{throw StoreError("Файл неполный. Получено "+String(length)+" байт.")}
+   let tmp=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+   try FileManager.default.moveItem(at:location,to:tmp)
+   result.resume(returning:tmp)
+  }catch{result.resume(throwing:error)}
+ }
+ func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError error:Error?){
+  if let result=continuation{continuation=nil;result.resume(throwing:error ?? StoreError("Загрузка прервана"))}
  }
 }
 @MainActor final class Model:ObservableObject{
@@ -44,23 +71,25 @@ final class DownloadGauge:NSObject,URLSessionTaskDelegate,@unchecked Sendable{
  @Published var uid=""
  @Published var displayName=""
  @Published var username=""
- @Published var photo:UIImage?
- @Published var photoHint=""
+ @Published var hidden=true
+ @Published var reviews=[DataMap]()
+ @Published var reviewProblem=""
  private var profileDate=Date.distantPast
  func profile(force:Bool=false)async{
   guard !uid.isEmpty,force || Date().timeIntervalSince(profileDate)>300 else{return}
   let requested=uid
-  for attempt in 0...1{
-   if attempt==1{try? await Task.sleep(nanoseconds:950_000_000)}
-   guard requested==uid,!Task.isCancelled else{return}
-   guard let d=try? await call("profile"),requested==uid,d["uid"] as? String==requested else{continue}
-   displayName=d["name"] as? String ?? displayName
-   username=d["username"] as? String ?? username
-   if let raw=d["photo"] as? String,let data=Data(base64Encoded:raw),let image=UIImage(data:data){
-    photoHint="";photo=image;profileDate=Date();return
-   }
-   if attempt==1{photoHint="Telegram не передал фото. Можно отправить фото боту с подписью /avatar и нажать «Обновить профиль».";profileDate=Date()}
-  }
+  guard let d=try? await call("profile"),requested==uid,d["uid"] as? String==requested else{return}
+  displayName=d["name"] as? String ?? ""
+  username=d["username"] as? String ?? ""
+  hidden=d["hidden"] as? Bool ?? true
+  profileDate=Date()
+ }
+ func loadReviews()async{
+  let requested=uid
+  do{
+   let data=try await call("reviews")
+   if requested==uid{reviews=data["items"] as? [DataMap] ?? [];reviewProblem=""}
+  }catch{if !Task.isCancelled{reviewProblem="Отзывы временно недоступны"}}
  }
  @Published var error=""
  @Published var status=""
@@ -96,7 +125,8 @@ final class DownloadGauge:NSObject,URLSessionTaskDelegate,@unchecked Sendable{
   let (d,response)=try await URLSession.shared.data(for:r)
   let c=(response as? HTTPURLResponse)?.statusCode
   guard c==200,let obj=try JSONSerialization.jsonObject(with:d) as? DataMap else{
-   if c==401 || c==403{logout()}
+   if c==409{throw StoreError("Можно оставить два отзыва. Удали один, чтобы написать новый.")}
+   if c==401 || (c==403 && route != "deleteReview"){logout()}
    throw StoreError(c==403 ? "Доступ ограничен." : c==401 ? "Введи новый код из бота." : "Ошибка запроса. Проверь данные и подключение.")
   }
   return obj
@@ -129,11 +159,11 @@ final class DownloadGauge:NSObject,URLSessionTaskDelegate,@unchecked Sendable{
  func account(_ login:Bool)async throws{
   let d=try await call(login ? "login":"me",["code":code.trimmingCharacters(in:.whitespacesAndNewlines)])
   if let t=d["token"] as? String{Session.save(t)}
-  if uid != d["uid"] as? String{photoHint="";photo=nil;displayName="";username="";profileDate = .distantPast}
+  if uid != d["uid"] as? String{hidden=true;reviews=[];displayName="";username="";profileDate = .distantPast}
   code="";uid=d["uid"] as? String ?? "";admin=d["admin"] as? Bool == true
   Task{await profile(force:login)}
  }
- func logout(){Session.save("");uid="";admin=false;displayName="";username="";photo=nil;profileDate = .distantPast;code=""}
+ func logout(){Session.save("");uid="";admin=false;displayName="";username="";hidden=true;reviews=[];profileDate = .distantPast;code=""}
  static var folder:URL {FileManager.default.urls(for:.cachesDirectory,in:.userDomainMask)[0].appendingPathComponent("UnityStoreIPA")}
  var saved:URL?{
   guard !version.isEmpty else{return nil}
@@ -150,15 +180,23 @@ final class DownloadGauge:NSObject,URLSessionTaskDelegate,@unchecked Sendable{
   let expected=digest,release=version
   transfer=id;setStage("Загрузка UnityTok")
   defer{transfer=nil;setStage("")}
+  func attempt()async throws->URL{
   let gauge=DownloadGauge{[weak self] done,total in
    Task{@MainActor in
     guard let self,self.transfer==id else{return}
     self.report(done,total)
    }
   }
-  let (tmp,res)=try await URLSession.shared.download(from:u,delegate:gauge)
+  return try await gauge.fetch(u)
+  }
+  let tmp:URL
+  do{tmp=try await attempt()}catch{
+   setStage("Повторная загрузка")
+   try await Task.sleep(nanoseconds:1_000_000_000)
+   tmp=try await attempt()
+  }
+  defer{try? FileManager.default.removeItem(at:tmp)}
   transfer=nil
-  guard (res as? HTTPURLResponse)?.statusCode==200 else{throw StoreError("Не удалось скачать IPA")}
   setStage("Проверка SHA-256")
   try await Task.detached {
    let f=try FileHandle(forReadingFrom:tmp);defer{try? f.close()}
@@ -282,6 +320,8 @@ struct Home:View{
  @State var install=false
  @State var expanded=true
  @State var help=false
+ @State private var publishOpen=false
+ @State private var manualOpen=false
  @AppStorage("store.auto") var auto=true
  @Environment(\.scenePhase) var phase
  var version:String{m.version.isEmpty ? "Проверка…":m.version}
@@ -398,7 +438,7 @@ struct Home:View{
     }
     Spacer();Image(systemName:"chevron.right")
    }.padding(14).background(Color(white:0.14),in:RoundedRectangle(cornerRadius:26))
-  }.disabled(m.url.isEmpty || m.busy)
+  }.disabled(m.url.isEmpty || m.busy || !m.status.isEmpty)
  }
  func tile(_ symbol:String,_ title:String,_ subtitle:String)->some View{
   VStack(alignment:.leading,spacing:5){
@@ -421,6 +461,23 @@ struct Home:View{
  @ViewBuilder var product:some View{
   cover.arrive(0)
   launch.arrive(1)
+  DisclosureGroup(isExpanded:$manualOpen.animation(motion)){
+   VStack(alignment:.leading,spacing:14){
+    Text("Скачай стабильный IPA в магазин, чтобы подписать или сохранить его позже.").roundType(15,.medium).foregroundColor(muted)
+    Button{m.run{try await m.download()}}label:{
+     Label(m.file==nil ? "Скачать IPA":"Скачать заново",systemImage:"arrow.down.circle.fill").roundType(16).frame(maxWidth:.infinity,minHeight:50).foregroundColor(ink).background(graphite,in:Capsule())
+    }.disabled(m.busy || m.url.isEmpty)
+    if m.file != nil{Button("Сохранить в «Файлы»"){show=true}}
+   }.padding(.top,14)
+  }label:{row("arrow.down.doc","Загрузка вручную",m.file==nil ? version:"Файл готов")}.card()
+  if !m.status.isEmpty{
+   VStack(alignment:.leading,spacing:10){
+    Text(m.status+"  "+m.amount).roundType(15)
+    StoreWave(value:m.fraction)
+   }.card()
+  }
+  if m.admin{publisher}
+  ReviewPanel(model:m)
   VStack(alignment:.leading,spacing:10){
    Text("Описание").roundType(19)
    Text("Настрой ленту TikTok под себя. Выбирай оформление, меняй скорость видео и сохраняй ролики и фотографии. Мод уже встроен в IPA. Выбери установку через AltStore Classic, свой сертификат или экспорт IPA.").roundType(16,.medium).foregroundColor(muted)
@@ -432,6 +489,29 @@ struct Home:View{
   DisclosureGroup(isExpanded:$expanded.animation(motion)){
    releaseNotes.transition(StoreMotion.enter(reduced))
   }label:{Text("Что нового").roundType(19)}.card().animation(motion,value:expanded)
+ }
+ var publisher:some View{
+  DisclosureGroup(isExpanded:$publishOpen.animation(motion)){
+   VStack(alignment:.leading,spacing:12){
+    Text("Укажи новый номер сборки, версию и прямую HTTPS-ссылку на стабильный IPA.").roundType(14,.medium).foregroundColor(muted)
+    releaseField("Номер сборки",$m.build).keyboardType(.numberPad)
+    releaseField("Версия",$m.name)
+    releaseField("HTTPS-ссылка на IPA",$m.link).keyboardType(.URL)
+    Button{
+     m.run{
+      _ = try await m.call("publish",["build":m.build,"version":m.name,"url":m.link])
+      try await m.refresh()
+      m.error="Обновление опубликовано"
+     }
+    }label:{
+     Label("Опубликовать",systemImage:"arrow.up.circle.fill").frame(maxWidth:.infinity,minHeight:50).foregroundColor(ink).background(graphite,in:Capsule())
+    }.disabled(m.busy || Int(m.build)==nil || m.name.isEmpty || !m.link.hasPrefix("https://"))
+   }.padding(.top,16)
+  }label:{row("shippingbox.fill","Новый патч","Публикация для всех пользователей")}.card()
+ }
+ func releaseField(_ hint:String,_ text:Binding<String>)->some View{
+  TextField(hint,text:text).textInputAutocapitalization(.never).autocorrectionDisabled().padding(15)
+   .background(.white.opacity(0.07),in:RoundedRectangle(cornerRadius:16))
  }
  var releaseNotes:some View{
    VStack(alignment:.leading,spacing:9){
@@ -448,14 +528,8 @@ struct Home:View{
   }
  }
  func userAvatar(_ size:CGFloat)->some View{
-  ZStack{
-   Circle().fill(graphite.opacity(0.13))
-   if let photo=m.photo{
-    Image(uiImage:photo).renderingMode(.original).resizable().scaledToFill().frame(width:size,height:size)
-   }else if !m.displayName.isEmpty{
-    Text(m.displayName.split(separator:" ").prefix(2).map{String($0.prefix(1))}.joined().uppercased()).roundType(size*0.36).foregroundColor(graphite)
-   }else{Image(systemName:m.uid.isEmpty ? "paperplane.fill":"person.fill").roundType(size*0.43).foregroundColor(graphite)}
-  }.frame(width:size,height:size).clipShape(Circle()).overlay(Circle().stroke(graphite.opacity(0.22)))
+  Image(systemName:"person.fill").roundType(size*0.46).foregroundColor(graphite)
+   .frame(width:size,height:size).background(.white.opacity(0.10),in:Circle())
  }
  var identity:some View{
   VStack(alignment:.leading,spacing:16){
@@ -474,7 +548,7 @@ struct Home:View{
     VStack(alignment:.leading,spacing:14){
     Divider()
     if m.uid.isEmpty{loginBox}else{
-     if !m.photoHint.isEmpty{Text(m.photoHint).roundType(13,.medium).foregroundColor(muted)}
+     PrivacySwitch(model:m)
      HStack{Label(m.admin ? "Администратор":"Аккаунт привязан",systemImage:"checkmark.seal.fill").foregroundColor(graphite);Spacer();Text("ID "+m.uid).foregroundColor(muted)}.roundType(13)
      HStack{
       Button("Обновить профиль"){Task{await m.profile(force:true)}}.tint(graphite)
@@ -510,17 +584,8 @@ struct Home:View{
  @ViewBuilder var preferences:some View{
   title("Аккаунт")
   identity.arrive(0)
-  if m.admin{
-   title("Управление")
-   VStack(spacing:12){
-    TextField("Номер сборки",text:$m.build).keyboardType(.numberPad)
-    TextField("Версия",text:$m.name)
-    TextField("HTTPS-ссылка на IPA",text:$m.link).textInputAutocapitalization(.never)
-    Button("Опубликовать"){m.run{_ = try await m.call("publish",["build":m.build,"version":m.name,"url":m.link]);try await m.refresh();m.error="Обновление опубликовано"}}
-   }.textFieldStyle(.roundedBorder).card()
-  }
   title("Установка")
-  Button{install=true}label:{row("signature","Подпись и установка","Apple ID, сертификат или IPA").card()}.arrive(1)
+  Button{install=true}label:{row("signature","Подпись и установка","Apple ID, сертификат или IPA").card()}.disabled(m.busy).arrive(1)
   title("Обновления")
   VStack(alignment:.leading,spacing:16){
    Toggle(isOn:$auto){row("bell.fill","Автопроверка","При возврате в магазин")}.tint(graphite)
@@ -534,7 +599,7 @@ struct Home:View{
   title("Помощь")
   DisclosureGroup(isExpanded:$help.animation(motion)){Text("Подпись нужна, чтобы iOS могла проверить приложение. Для Apple ID требуется AltStore Classic и AltServer. Для подписи на устройстве выбери свой .p12 и подходящий .mobileprovision.").foregroundColor(muted).padding(.top,8)}label:{row("signature","Как подписать IPA")}.card()
   title("О приложении")
-  Link(destination:URL(string:"https://github.com/mendeveloperr/UnityStore")!){row("info.circle","UnityStore 1.0.8","mentaldev · Исходный код").card()}
+  Link(destination:URL(string:"https://github.com/mendeveloperr/UnityStore")!){row("info.circle","UnityStore 1.0.9","mentaldev · Исходный код").card()}
  }
 }
 @main struct UnityStore:App{var body:some Scene{WindowGroup{Home()}}}
@@ -588,6 +653,94 @@ private struct VersionNotes:View {
     }else if found && !value.isEmpty{rows.append(value)}
    }
    if rows.contains("Добавлено"){remote=rows.joined(separator:"\n")}
+  }
+ }
+}
+
+struct PrivacySwitch:View {
+ @ObservedObject var model:Model
+ var body:some View{
+  Button{
+   model.run{
+    let response=try await model.call("privacy",["hidden":!model.hidden])
+    model.hidden=response["hidden"] as? Bool ?? true
+    await model.loadReviews()
+   }
+  }label:{
+   HStack{
+    VStack(alignment:.leading,spacing:5){
+     Text("Скрыть Telegram").roundType(16)
+     Text(model.hidden ? "В отзывах видны имя и «Аноним»":"В отзывах видны имя и @username").roundType(13,.medium).foregroundColor(muted)
+    }
+    Spacer()
+    Capsule().fill(model.hidden ? graphite:panel).frame(width:54,height:32)
+     .overlay(Capsule().stroke(muted,lineWidth:1))
+     .overlay(Circle().fill(model.hidden ? ink:muted).frame(width:model.hidden ? 24:17)
+      .overlay{if model.hidden{Image(systemName:"checkmark").roundType(12).foregroundColor(.white)}}
+      .offset(x:model.hidden ? 11 : -11)).animation(StoreMotion.snap,value:model.hidden)
+   }
+  }.disabled(model.busy).accessibilityValue(model.hidden ? "Включено":"Выключено")
+ }
+}
+struct ReviewPanel:View{
+ @ObservedObject var model:Model
+ @State private var draft=""
+ @State private var stars=0
+ @State private var deleting=""
+ @State private var opened=false
+ var body:some View{
+  DisclosureGroup(isExpanded:$opened){
+   VStack(alignment:.leading,spacing:15){
+    if model.uid.isEmpty{
+     Text("Войди через Telegram в настройках, чтобы оставить отзыв.").foregroundColor(muted)
+    }else if model.reviews.filter({$0["mine"] as? Bool == true}).count<2{
+     Text(model.hidden ? "Публикуется имя без @username":"Публикуются имя и @username").foregroundColor(muted)
+     HStack(spacing:2){
+      ForEach(1...5,id:\.self){i in
+       Button{stars=i}label:{Image(systemName:i<=stars ? "star.fill":"star").roundType(22).frame(width:43,height:44)}.accessibilityLabel("Оценка \(i) из 5")
+      }
+     }
+     TextField("Расскажи о UnityTok",text:$draft,axis:.vertical).lineLimit(2...6).padding(14).background(.white.opacity(0.06),in:RoundedRectangle(cornerRadius:16))
+     Text("\(draft.unicodeScalars.count) / 500").foregroundColor(muted)
+     Button{
+      model.run{
+       _ = try await model.call("review",["stars":stars,"text":draft])
+       draft="";stars=0;await model.loadReviews()
+      }
+     }label:{Text("Опубликовать отзыв").roundType(16).frame(maxWidth:.infinity,minHeight:48).foregroundColor(ink).background(graphite,in:Capsule())}
+      .disabled(stars==0 || draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || draft.unicodeScalars.count>500 || model.busy)
+    }else{Text("У тебя два отзыва. Удали один, чтобы оставить новый.")}
+    if !model.reviewProblem.isEmpty{Text(model.reviewProblem)}
+    ForEach(Array(model.reviews.enumerated()),id:\.offset){entry in
+     review(entry.element)
+    }
+    Button("Обновить отзывы"){Task{await model.loadReviews()}}
+   }.roundType(15,.medium).padding(.top,14).task(id:model.uid){draft="";stars=0;await model.loadReviews()}
+  }label:{Label("Отзывы о UnityTok",systemImage:"star.bubble").roundType(18)}.card()
+   .confirmationDialog("Удалить отзыв?",isPresented:Binding(get:{!deleting.isEmpty},set:{if !$0{deleting=""}}),titleVisibility:.visible){
+    Button("Удалить",role:.destructive){
+     let id=deleting
+     model.run{_ = try await model.call("deleteReview",["id":id]);await model.loadReviews()}
+    }
+   }
+ }
+ func review(_ item:DataMap)->some View{
+  let user=item["username"] as? String ?? ""
+  let stars=max(0,min(5,item["stars"] as? Int ?? 0))
+  return VStack(alignment:.leading,spacing:7){
+   Divider()
+   HStack{
+    VStack(alignment:.leading){
+     Text(verbatim:item["name"] as? String ?? "Участник").roundType(16)
+     Text(verbatim:user.isEmpty ? "Аноним":"@"+user).roundType(13,.medium).foregroundColor(muted)
+    }
+    Spacer()
+    if model.admin || item["mine"] as? Bool == true{
+     Button{deleting=item["id"] as? String ?? ""}label:{Image(systemName:"trash").frame(width:44,height:44)}.accessibilityLabel("Удалить отзыв")
+    }
+   }
+   Text(String(repeating:"★",count:stars)).foregroundColor(graphite)
+   Text(verbatim:item["text"] as? String ?? "").fixedSize(horizontal:false,vertical:true)
   }
  }
 }
