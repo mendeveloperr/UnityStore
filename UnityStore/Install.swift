@@ -130,6 +130,7 @@ struct InstallView:View{
  @Environment(\.accessibilityReduceMotion) private var reduced
  private var motion:Animation{StoreMotion.navigation(reduced)}
  @ObservedObject var model:Model
+ var archived=false
  @Environment(\.dismiss) var dismiss
  @State private var key:Data?
  @State private var profile:Data?
@@ -214,6 +215,7 @@ struct InstallView:View{
       Text("Экспорт IPA").roundType(20)
       Text("Сохрани IPA в «Файлы» или отправь в приложение для подписи.").foregroundColor(muted)
       action("Поделиться IPA","square.and.arrow.up"){prepare(false)}
+      if !archived{
       Divider()
       Text("Если загрузка прервалась, бот пришлёт IPA или прямую ссылку на стабильную версию.").foregroundColor(muted)
       Link(destination:URL(string:"https://t.me/unitytokbot?start=ipa")!){
@@ -221,6 +223,7 @@ struct InstallView:View{
         .roundType(15).multilineTextAlignment(.center).padding(.horizontal,12)
         .frame(maxWidth:.infinity,minHeight:52).foregroundColor(graphite)
         .overlay(Capsule().stroke(graphite.opacity(0.55)))
+      }
       }
      }
      }.roundType(15,.medium).card().id(mode)

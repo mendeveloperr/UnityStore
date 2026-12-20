@@ -317,7 +317,8 @@ struct Home:View{
  }
  @State var account=false
  @State var install=false
- @State var expanded=true
+ @State var expanded=false
+ @State private var older:StableIPA?
  @State var help=false
  @State private var publishOpen=false
  @AppStorage("store.auto") var auto=true
@@ -347,6 +348,7 @@ struct Home:View{
    }.animation(motion,value:page)
   }.buttonStyle(ElasticButton()).preferredColorScheme(.dark).tint(graphite).foregroundStyle(Color.white)
    .alert("UnityStore",isPresented:Binding(get:{!m.error.isEmpty},set:{if !$0{m.error=""}})){Button("ОК"){m.error=""}}message:{Text(m.error)}
+   .sheet(item:$older){release in HistoricalInstall(release:release)}
    .sheet(isPresented:$install){InstallView(model:m).preferredColorScheme(.dark)}
    .onAppear{m.run{try await m.refresh()}}
    .onChange(of:phase){p in if p == .active && auto && !m.signingIn{m.run{try await m.refresh()}}}
@@ -466,7 +468,9 @@ struct Home:View{
   cover.arrive(0)
   launch.arrive(1)
   if m.admin{publisher}
-  ReviewPanel(model:m)
+  DisclosureGroup(isExpanded:$expanded.animation(motion)){
+   releaseNotes.transition(StoreMotion.enter(reduced))
+  }label:{Text("Что нового").roundType(19)}.card().animation(motion,value:expanded)
   VStack(alignment:.leading,spacing:10){
    Text("Описание").roundType(19)
    Text("Настрой ленту TikTok под себя. Выбирай оформление, меняй скорость видео и сохраняй ролики и фотографии. Мод уже встроен в IPA. Выбери установку через AltStore Classic, свой сертификат или экспорт IPA.").roundType(16,.medium).foregroundColor(muted)
@@ -475,9 +479,7 @@ struct Home:View{
    Link(destination:tg){Label("Telegram",systemImage:"paperplane.fill").padding(.horizontal,16).frame(height:44).overlay(Capsule().stroke(graphite.opacity(0.55)))}
    Link(destination:URL(string:repo+"/tree/main/src")!){Label("Исходники",systemImage:"chevron.left.forwardslash.chevron.right").padding(.horizontal,16).frame(height:44).overlay(Capsule().stroke(graphite.opacity(0.55)))}
   }.roundType(15).foregroundColor(graphite).minimumScaleFactor(0.8)
-  DisclosureGroup(isExpanded:$expanded.animation(motion)){
-   releaseNotes.transition(StoreMotion.enter(reduced))
-  }label:{Text("Что нового").roundType(19)}.card().animation(motion,value:expanded)
+  ReviewPanel(model:m)
  }
  var publisher:some View{
   DisclosureGroup(isExpanded:$publishOpen.animation(motion)){
@@ -506,6 +508,7 @@ struct Home:View{
    VStack(alignment:.leading,spacing:9){
     Text("UnityTok "+version)
     VersionNotes(version:version)
+    ReleasePicker(latest:version){older=$0}
     Link("История версий",destination:URL(string:repo+"/blob/main/CHANGELOG.md")!)
    }.roundType(15,.medium).foregroundColor(muted).frame(maxWidth:.infinity,alignment:.leading).padding(.top,6)
  }
@@ -588,7 +591,7 @@ struct Home:View{
   title("Помощь")
   DisclosureGroup(isExpanded:$help.animation(motion)){Text("Подпись нужна, чтобы iOS могла проверить приложение. Для Apple ID требуется AltStore Classic и AltServer. Для подписи на устройстве выбери свой .p12 и подходящий .mobileprovision.").foregroundColor(muted).padding(.top,8)}label:{row("signature","Как подписать IPA")}.card()
   title("О приложении")
-  Link(destination:URL(string:"https://github.com/mendeveloperr/UnityStore")!){row("info.circle","UnityStore 1.0.10","mentaldev · Исходный код").card()}
+  Link(destination:URL(string:"https://github.com/mendeveloperr/UnityStore")!){row("info.circle","UnityStore 1.1.0","mentaldev · Исходный код").card()}
  }
 }
 @main struct UnityStore:App{var body:some Scene{WindowGroup{Home()}}}
@@ -713,6 +716,51 @@ struct ReviewPanel:View{
     }
    }
  }
+ func react(_ item:DataMap,_ value:Int){
+  let current=item["vote"] as? Int ?? 0
+  let id=item["id"] as? String ?? ""
+  model.run{
+   _ = try await model.call("vote",["id":id,"vote":current==value ? 0:value])
+   await model.loadReviews()
+  }
+ }
+ func reaction(_ item:DataMap,_ value:Int)->some View{
+  let icon=value==1 ? "hand.thumbsup":"hand.thumbsdown"
+  let active=(item["vote"] as? Int)==value
+  let count=item[value==1 ? "likes":"dislikes"] as? Int ?? 0
+  return Button{react(item,value)}label:{
+   Label(String(count),systemImage:icon+(active ? ".fill":"")).roundType(15)
+    .foregroundColor(active ? ink:graphite).padding(.horizontal,15).frame(height:44)
+    .background(active ? graphite:Color.white.opacity(0.07),in:Capsule())
+  }.disabled(model.uid.isEmpty || model.busy)
+   .accessibilityLabel((value==1 ? "Нравится, ":"Не нравится, ")+String(count))
+ }
+ func badges(_ item:DataMap)->some View{
+  let pinned=(item["pinned"] as? NSNumber)?.doubleValue ?? 0
+  return VStack(alignment:.leading,spacing:9){
+   if pinned>0{Label("Закреплено",systemImage:"pin.fill").roundType(13).foregroundColor(graphite)}
+   if item["ownerLiked"] as? Bool == true{
+    Label("Нравится владельцу UnityTok",systemImage:"heart.fill").roundType(13,.heavy)
+     .foregroundColor(.black).padding(.horizontal,12).padding(.vertical,8)
+     .background(LinearGradient(colors:[Color(red:1,green:0.87,blue:0.53),Color(red:1,green:0.72,blue:0.55)],startPoint:.leading,endPoint:.trailing),in:Capsule())
+   }
+   HStack{
+    reaction(item,1)
+    reaction(item,-1)
+    Spacer()
+    if model.admin{
+     Button{
+      let id=item["id"] as? String ?? ""
+      model.run{
+       _ = try await model.call("pin",["id":id,"pin":pinned==0])
+       await model.loadReviews()
+      }
+     }label:{Image(systemName:pinned>0 ? "pin.slash":"pin").frame(width:44,height:44)}
+      .accessibilityLabel(pinned>0 ? "Открепить":"Закрепить").disabled(model.busy)
+    }
+   }
+  }
+ }
  func review(_ item:DataMap)->some View{
   let user=item["username"] as? String ?? ""
   let stars=max(0,min(5,item["stars"] as? Int ?? 0))
@@ -730,6 +778,75 @@ struct ReviewPanel:View{
    }
    Text(String(repeating:"★",count:stars)).foregroundColor(graphite)
    Text(verbatim:item["text"] as? String ?? "").fixedSize(horizontal:false,vertical:true)
+   badges(item)
   }
+ }
+}
+
+struct StableIPA:Identifiable{
+ let id:String
+ let url:String
+ let digest:String
+ static func published(_ entry:DataMap)->StableIPA?{
+  guard entry["draft"] as? Bool == false,entry["prerelease"] as? Bool == false,
+        let tag=entry["tag_name"] as? String,
+        tag.range(of:"^v?[0-9]+\\.[0-9]+\\.[0-9]+$",options:.regularExpression) != nil else{return nil}
+  let version=tag.hasPrefix("v") ? String(tag.dropFirst()):tag
+  let file="UnityTok-"+version+"-release.ipa"
+  guard let assets=entry["assets"] as? [DataMap],let asset=assets.first(where:{$0["name"] as? String==file}),
+        let url=asset["browser_download_url"] as? String,url==repo+"/releases/download/"+tag+"/"+file else{return nil}
+  return StableIPA(id:version,url:url,digest:asset["digest"] as? String ?? "")
+ }
+}
+struct HistoricalInstall:View{
+ @StateObject private var package:Model
+ @MainActor init(release:StableIPA){
+  let model=Model()
+  model.version=release.id;model.url=release.url;model.digest=release.digest;model.file=model.saved
+  _package=StateObject(wrappedValue:model)
+ }
+ var body:some View{InstallView(model:package,archived:true).preferredColorScheme(.dark)}
+}
+struct ReleasePicker:View{
+ let latest:String
+ let select:(StableIPA)->Void
+ @State private var entries=[StableIPA]()
+ @State private var expanded=false
+ @State private var loading=false
+ @State private var failed=false
+ var body:some View{
+  DisclosureGroup(isExpanded:$expanded){
+   VStack(alignment:.leading,spacing:10){
+    if loading{ProgressView()}
+    else if failed{Button("Повторить загрузку"){Task{await load()}}}
+    else if entries.isEmpty{Text("Более ранних стабильных IPA пока нет.")}
+    else{
+     Text("Выбери версию для установки. Перед откатом сохрани важные данные.")
+     ForEach(entries){entry in
+      Button{select(entry)}label:{
+       HStack{Text("UnityTok "+entry.id);Spacer();Image(systemName:"arrow.down.circle.fill")}.padding(14).background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:16))
+      }
+     }
+    }
+   }.padding(.top,10)
+  }label:{Label("Откат версии",systemImage:"clock.arrow.circlepath").foregroundColor(.white).roundType(16)}
+   .task(id:expanded ? latest:""){if expanded{await load()}}
+ }
+ func load()async{
+  loading=true;failed=false
+  defer{loading=false}
+  do{
+   var result=[StableIPA]()
+   for page in 1...10{
+    let url=URL(string:"https://api.github.com/repos/mendeveloperr/UnityTok-Source/releases?per_page=100&page="+String(page))!
+    let (data,response)=try await URLSession.shared.data(from:url)
+    guard (response as? HTTPURLResponse)?.statusCode==200,let rows=try JSONSerialization.jsonObject(with:data) as? [DataMap] else{throw StoreError("GitHub недоступен")}
+    for release in rows.compactMap(StableIPA.published) where release.id.compare(latest,options:.numeric) == .orderedAscending{
+     if !result.contains(where:{$0.id==release.id}){result.append(release)}
+    }
+    if rows.count<100{break}
+   }
+   entries=result.sorted{$0.id.compare($1.id,options:.numeric) == .orderedDescending}
+  }catch{failed=true}
  }
 }

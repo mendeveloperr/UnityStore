@@ -13,7 +13,7 @@ export default {async fetch(r,e){
  if(path==="/telegram"){
   if(!e.HOOK || r.headers.get("X-Telegram-Bot-Api-Secret-Token")!==e.HOOK)return json({},403);
  }else if(!(await e.LIMIT.limit({key:r.headers.get("cf-connecting-ip")||"unknown"})).success)return json({},429);
- if(!["/latest","/login","/me","/profile","/publish","/reviews","/review","/deleteReview","/privacy","/telegram"].includes(path))return json({},404);
+ if(!["/latest","/login","/me","/profile","/publish","/reviews","/review","/pin","/vote","/deleteReview","/privacy","/telegram"].includes(path))return json({},404);
  if(path!=="/latest" && r.method!=="POST")return json({},405);
  if(Number(r.headers.get("content-length")||1)>32000)return json({},413);
  return e.DB.getByName("main").fetch(r);
@@ -140,9 +140,18 @@ export class Store extends DurableObject{
   if(viewer)for(const id of await db.get("mine:"+viewer)||[]){
    if(!rows.has(id)){const item=await db.get(id);if(item)rows.set(id,item);}
   }
-  return json({items:[...rows].map(([id,{author,stars,text,name,username,hidden}])=>({
-    id,stars,text,name,username:hidden?"":username,mine:viewer===author
-  }))});
+  const pins=await db.list({prefix:"pinned:"});
+  for(const id of pins.values()){
+   if(!rows.has(id)){const item=await db.get(id);if(item)rows.set(id,item);}
+  }
+  const votes=viewer?await db.list({prefix:"vote:"+viewer+":"}):new Map();
+  const items=[...rows].map(([id,row])=>({
+   id,stars:row.stars,text:row.text,name:row.name,username:row.hidden?"":row.username,mine:viewer===row.author,
+   likes:row.likes||0,dislikes:row.dislikes||0,pinned:row.pinned||0,ownerLiked:!!row.ownerLiked,
+   vote:votes.get("vote:"+viewer+":"+id)||0
+  }));
+  items.sort((a,b)=>b.pinned-a.pinned || b.id.localeCompare(a.id));
+  return json({items});
  };
  if(path==="/reviews"&&!r.headers.get("authorization"))return listReviews(null);
  let uid,token;
@@ -173,12 +182,32 @@ export class Store extends DurableObject{
   });
   return json({hidden:b.hidden});
  }
- if(path==="/deleteReview"){
+ if(["/deleteReview","/vote","/pin"].includes(path)){
   if(typeof b.id!=="string"||!/^review:[0-9]+:[a-f0-9-]{36}$/.test(b.id))return json({},400);
   return db.transaction(async tx=>{
    const row=await tx.get(b.id);
    if(!row)return json({},404);
+   if(path==="/pin"){
+    if(uid!==owner)return json({},403);
+    if(typeof b.pin!=="boolean")return json({},400);
+    row.pinned=b.pin?Date.now():0;
+    if(b.pin)await tx.put("pinned:"+b.id,b.id);else await tx.delete("pinned:"+b.id);
+    await tx.put(b.id,row);
+    return json({ok:true});
+   }
+   if(path==="/vote"){
+    if(![-1,0,1].includes(b.vote))return json({},400);
+    const key="vote:"+uid+":"+b.id;
+    const prev=await tx.get(key)||0;
+    row.likes=Math.max(0,(row.likes||0)+Number(b.vote===1)-Number(prev===1));
+    row.dislikes=Math.max(0,(row.dislikes||0)+Number(b.vote===-1)-Number(prev===-1));
+    if(uid===owner)row.ownerLiked=b.vote===1;
+    if(b.vote)await tx.put(key,b.vote);else await tx.delete(key);
+    await tx.put(b.id,row);
+    return json({ok:true});
+   }
    if(uid!==owner&&row.author!==uid)return json({},403);
+   await tx.delete("pinned:"+b.id);
    const index="mine:"+row.author;
    await tx.put(index,(await tx.get(index)||[]).filter(key=>key!==b.id));
    await tx.delete(b.id);
