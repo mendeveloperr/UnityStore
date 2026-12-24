@@ -314,7 +314,7 @@ struct InstallView:View {
     .foregroundColor(secondary ? graphite:ink).background(secondary ? surface:graphite,in:Capsule())
   }
  }
- func picker(_ kind:Pick,_ title:String,_ symbol:String,_ selected:Bool=false)->some View {
+ private func picker(_ kind:Pick,_ title:String,_ symbol:String,_ selected:Bool=false)->some View {
   Button{pick=kind}label:{
    HStack(spacing:12){
     Image(systemName:selected ? "checkmark.circle.fill":symbol).roundType(20).foregroundColor(graphite).frame(width:24)
@@ -435,7 +435,7 @@ struct InstallView:View {
   if let imported{try? FileManager.default.removeItem(at:imported.file)}
   imported=nil
  }
- func receive(_ url:URL,_ choice:Pick){
+ private func receive(_ url:URL,_ choice:Pick){
   reset();model.installing=true;status="Проверка файла"
   Task{
    defer{model.installing=false}

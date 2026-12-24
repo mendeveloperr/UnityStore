@@ -90,6 +90,7 @@ jobs:
           plistlib.dump(p,open("Payload/UnityStore.app/Info.plist","wb"))
           PY
           codesign --deep --force -s - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
           zip -qr UnityStore.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
