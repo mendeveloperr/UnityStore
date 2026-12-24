@@ -292,6 +292,9 @@ struct InstallView:View {
     if let url{receive(url,choice)}
    }}
    .sheet(item:$shared){Share(file:$0.file)}
+   .onChange(of:model.selectionID){_ in
+    if !model.installing{discardImported();reset()}
+   }
    .onChange(of:model.version){_ in
     if !model.installing && imported==nil && transfer==nil{result=nil;status=""}
    }

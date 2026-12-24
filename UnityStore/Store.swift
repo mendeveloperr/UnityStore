@@ -66,6 +66,7 @@ final class DownloadGauge:NSObject,URLSessionDownloadDelegate,@unchecked Sendabl
 }
 @MainActor final class Model:ObservableObject{
  @Published var installing=false
+ @Published var selectionID=0
  @Published var historical:StableIPA?
  @Published var latest=""
  @Published var version=""
@@ -165,7 +166,7 @@ final class DownloadGauge:NSObject,URLSessionDownloadDelegate,@unchecked Sendabl
  }
  func choose(_ entry:StableIPA){
   guard !installing else{return}
-  historical=entry;version=entry.id;url=entry.url;digest=entry.digest;file=saved
+  selectionID+=1;historical=entry;version=entry.id;url=entry.url;digest=entry.digest;file=saved
  }
  private func verify(_ tmp:URL,_ expected:String)async throws{
   try await Task.detached {
@@ -387,7 +388,7 @@ struct Home:View {
   m.run{
    let previous=m.historical
    m.historical=nil
-   do{try await m.refresh()}catch{if previous?.id==m.version{m.historical=previous};throw error}
+   do{try await m.refresh();m.selectionID+=1}catch{if previous?.id==m.version{m.historical=previous};throw error}
   }
  }
  var hero:some View{

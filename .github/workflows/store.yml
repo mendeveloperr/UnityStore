@@ -1,12 +1,24 @@
 name: UnityStore
 on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        type: choice
+        description: macOS image
+        required: true
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-26-intel
+          - macos-15
+          - macos-26
   push:
     paths: ['UnityStore/*.png','UnityStore/*.swift','UnityStore/*.c','UnityStore/*.h','Tests/**','.github/workflows/store.yml']
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     steps:
       - uses: actions/checkout@v4
       - run: |
