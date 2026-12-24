@@ -1,6 +1,7 @@
 set -eu
 dir=$(mktemp -d)
-base=$(brew --prefix openssl@3)
+base=/usr
+if [ "$(uname)" = Darwin ]; then base=$(brew --prefix openssl@3); fi
 export PATH="$base/bin:$PATH"
 cc -Wall -Werror -I"$base/include" -IUnityStore Tests/sign.c UnityStore/UnitySigner.c -L"$base/lib" -lcrypto -o "$dir/test"
 cd "$dir"

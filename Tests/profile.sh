@@ -1,0 +1,46 @@
+set -eu
+dir=$(mktemp -d)
+# Compile the same Foundation and C code used in the app, without UIKit.
+{
+ echo 'import Foundation'
+ sed -n '/^typealias DataMap/,/^@MainActor enum Session/{ /^@MainActor enum Session/!p; }' UnityStore/Store.swift
+ sed -n '/^struct Credentials {/,/^ static func inspect(/{ /^ static func inspect(/!p; }' UnityStore/Install.swift
+ echo '}'
+ cat <<'SWIFT'
+func read(_ path:String)throws->Data{try Data(contentsOf:URL(fileURLWithPath:path))}
+let p12=try read("test.p12")
+let profile=try read("profile.cms")
+let pair=try Credentials.prepare(p12,profile,"test")
+precondition(pair.bundle=="com.zhiliaoapp.musically")
+let xml=try PropertyListSerialization.propertyList(from:pair.entitlements,format:nil) as! DataMap
+precondition(xml["application-identifier"] as? String=="TEAM.com.zhiliaoapp.musically")
+precondition(xml["keychain-access-groups"] as? [String]==["TEAM.com.zhiliaoapp.musically"])
+for file in ["expired.cms","store.cms","other.cms"] {
+ do{_ = try Credentials.prepare(p12,read(file),"test");fatalError("Accepted invalid pair")}
+ catch let e as StoreError{print(e.reason)}
+}
+print("Profile selection, dates, distribution and wildcard tests passed")
+SWIFT
+} > "$dir/main.swift"
+cc -c UnityStore/UnitySigner.c -o "$dir/us.o"
+swiftc -import-objc-header UnityStore/UnitySigner.h "$dir/main.swift" "$dir/us.o" -lcrypto -o "$dir/check"
+cd "$dir"
+for id in a b; do
+ openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=test$id" -keyout "$id.key" -out "$id.pem" 2>/dev/null
+ openssl x509 -in "$id.pem" -outform DER -out "$id.der"
+done
+openssl pkcs12 -export -in a.pem -inkey a.key -out test.p12 -passout pass:test
+python3 - <<'PY'
+import plistlib,datetime
+from pathlib import Path
+for name in ["profile","expired","store","other"]:
+ certs=[Path("b.der").read_bytes()]
+ if name!="other":certs.append(Path("a.der").read_bytes())
+ p=dict(Entitlements={"application-identifier":"TEAM.*","keychain-access-groups":["TEAM.*"]},DeveloperCertificates=certs,ExpirationDate=datetime.datetime(2001 if name=="expired" else 2099,1,1))
+ if name!="store":p["ProvisionedDevices"]=["test"]
+ Path(name+".plist").write_bytes(plistlib.dumps(p))
+PY
+for entry in profile expired store other; do
+ openssl cms -sign -nodetach -binary -in "$entry.plist" -signer a.pem -inkey a.key -outform DER -out "$entry.cms"
+done
+./check

@@ -1,0 +1,17 @@
+name: Validate UnityStore
+on:
+  push:
+    paths: ['UnityStore/*.swift','UnityStore/*.c','UnityStore/*.h','UnityStore/worker.mjs','Tests/**','.github/workflows/validate.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -eu
+          node Tests/store.mjs
+          swiftc -frontend -parse UnityStore/*.swift
+          bash Tests/sign.sh
+          bash Tests/profile.sh
