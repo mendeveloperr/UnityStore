@@ -1,16 +1,18 @@
 name: UnityStore
 on:
   push:
-    paths: ['UnityStore/*.png','UnityStore/*.swift','.github/workflows/store.yml']
+    paths: ['UnityStore/*.png','UnityStore/*.swift','UnityStore/*.c','UnityStore/*.h','Tests/**','.github/workflows/store.yml']
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - run: |
           set -e
+          node Tests/store.mjs
+          bash Tests/sign.sh
           app=Payload/UnityStore.app
           mkdir -p "$app"
           curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.zip -o gen.zip && unzip -q gen.zip && export PATH="$PWD/xcodegen/bin:$PATH"
@@ -21,6 +23,9 @@ jobs:
           packages:
             Zsign:
               path: Zsign
+            OpenSSL:
+              url: https://github.com/krzyzanowskim/OpenSSL
+              from: 3.3.3001
             ZIPFoundation:
               url: https://github.com/weichsel/ZIPFoundation
               exactVersion: 0.9.20
@@ -30,14 +35,18 @@ jobs:
               platform: iOS
               deploymentTarget: "16.0"
               sources:
+                - UnityStore/UnitySigner.c
+                - UnityStore/UnitySigner.h
                 - UnityStore/Install.swift
                 - UnityStore/Store.swift
               dependencies:
+                - package: OpenSSL
                 - package: Zsign
                 - package: ZIPFoundation
               settings:
                 PRODUCT_BUNDLE_IDENTIFIER: app.unitytok.store
                 GENERATE_INFOPLIST_FILE: YES
+                SWIFT_OBJC_BRIDGING_HEADER: UnityStore/UnitySigner.h
                 SWIFT_VERSION: "5.0"
                 TARGETED_DEVICE_FAMILY: "1"
           EOF
@@ -76,7 +85,7 @@ jobs:
           sips -z 180 180 graphite.png --out "$app/AppIcon60@3x.png"
           python3 - <<'PY'
           import plistlib
-          p=dict(CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="12",CFBundleShortVersionString="1.1.0",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
+          p=dict(CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="13",CFBundleShortVersionString="1.1.1",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
           plistlib.dump(p,open("Payload/UnityStore.app/Info.plist","wb"))
           PY
           codesign --deep --force -s - "$app"

@@ -20,12 +20,12 @@ final class LocalPackage {
   listener=try NWListener(using:config)
  }
  deinit{listener.cancel()}
- func start(bundle:String,result:@escaping (URL?)->Void){
+ func start(bundle:String,version:String,result:@escaping (URL?)->Void){
   listener.stateUpdateHandler={ [weak self] state in
    guard let self else{return}
    if case .failed = state{result(nil);return}
    guard case .ready=state,let port=self.listener.port else{return}
-   let address=host+"/install.plist?p=\(port.rawValue)&k=\(self.key)&b=\(bundle)"
+   let address=host+"/install.plist?p=\(port.rawValue)&k=\(self.key)&b=\(bundle)&v=\(version)"
    let escaped=address.addingPercentEncoding(withAllowedCharacters:.alphanumerics) ?? ""
    result(URL(string:"itms-services://?action=download-manifest&url="+escaped))
   }
@@ -77,233 +77,331 @@ final class LocalPackage {
  }
 }
 
+
+struct Credentials {
+ let container:Data
+ let temporary:String
+ let profile:Data
+ let bundle:String
+ let entitlements:Data
+ let expiry:Date
+
+ static func decodeProfile(_ profile:Data)throws->DataMap {
+  guard (1...5000000).contains(profile.count) else{throw StoreError("Проверь размер профиля.")}
+  var bytes=[UInt8](repeating:0,count:profile.count)
+  let n=profile.withUnsafeBytes{ (p:UnsafeRawBufferPointer) in
+   USContent(p.bindMemory(to:UInt8.self).baseAddress,Int32(profile.count),&bytes,Int32(profile.count))
+  }
+  guard n>0,let plist=try? PropertyListSerialization.propertyList(from:Data(bytes.prefix(Int(n))),format:nil) as? DataMap,
+        let expiry=plist["ExpirationDate"] as? Date else{throw StoreError("Не удалось прочитать .mobileprovision. Выбери профиль Apple для iOS.")}
+  guard expiry>Date() else{throw StoreError("Профиль истёк "+expiry.formatted(date:.numeric,time:.omitted)+". Выбери новый профиль.")}
+  guard plist["ProvisionsAllDevices"] as? Bool == true || (plist["ProvisionedDevices"] as? [String])?.isEmpty == false else{
+   throw StoreError("Профиль не разрешает прямую установку. Для личного iPhone нужен профиль разработки или Ad Hoc с этим устройством.")
+  }
+  return plist
+ }
+
+ static func prepare(_ file:Data,_ profile:Data,_ password:String)throws->Credentials {
+  let plist=try decodeProfile(profile)
+  guard !password.utf8.contains(0),file.count<=5000000,!file.isEmpty else{throw StoreError("Проверь файл и символы в пароле.")}
+  guard let certs=plist["DeveloperCertificates"] as? [Data],!certs.isEmpty,
+        let expiry=plist["ExpirationDate"] as? Date,
+        var ent=plist["Entitlements"] as? DataMap,let app=ent["application-identifier"] as? String,
+        let dot=app.firstIndex(of:".") else{throw StoreError("В профиле нет сертификатов или App ID.")}
+  let prefix=String(app[...dot]),match=String(app[app.index(after:dot)...])
+  let bid=match=="*" ? "com.zhiliaoapp.musically" : (match.hasSuffix(".*") ? String(match.dropLast())+"unitytok":match)
+  guard PackageInfo.validBundle(bid) else{throw StoreError("Неподдерживаемый App ID в профиле.")}
+  ent["application-identifier"]=prefix+bid
+  if let groups=ent["keychain-access-groups"] as? [String],groups.contains(prefix+"*"){
+   ent["keychain-access-groups"]=groups.map{$0==prefix+"*" ? prefix+bid : $0}
+  }
+  let xml=try PropertyListSerialization.data(fromPropertyList:ent,format:.xml,options:0)
+  let secret=UUID().uuidString
+  var expired=false
+  for cert in certs where !cert.isEmpty {
+   var buffer=[UInt8](repeating:0,count:65536)
+   let n=file.withUnsafeBytes{ (p:UnsafeRawBufferPointer) in
+    cert.withUnsafeBytes{ (q:UnsafeRawBufferPointer) in
+     USPrepare(p.bindMemory(to:UInt8.self).baseAddress,Int32(file.count),password,
+               q.bindMemory(to:UInt8.self).baseAddress,Int32(cert.count),secret,&buffer,65536)
+    }
+   }
+   switch n {
+   case -1:throw StoreError("Формат файла не распознан. Выбери контейнер .p12 или .pfx.")
+   case -2:throw StoreError("Не удалось проверить целостность .p12. Проверь пароль, включая пробелы, или заново экспортируй файл.")
+   case -3:throw StoreError("В контейнере нет закрытого ключа. Экспортируй сертификат вместе с ключом.")
+   case -4:continue
+   case -5:expired=true;continue
+   case 1...:return Credentials(container:Data(buffer.prefix(Int(n))),temporary:secret,profile:profile,bundle:bid,entitlements:xml,expiry:expiry)
+   default:throw StoreError("Не удалось прочитать ключ. Попробуй заново экспортировать .p12 в формате AES-256.")
+   }
+  }
+  throw StoreError(expired ? "Срок действия сертификата ещё не начался или уже истёк. Проверь дату на iPhone." : "Ключ не соответствует сертификатам профиля. Выбери .mobileprovision для этого ключа.")
+ }
+}
+
+struct PackageInfo {
+ let file:URL
+ let bundle:String
+ let version:String
+ let signed:Bool
+ static func validBundle(_ value:String)->Bool {
+  (3...160).contains(value.count) && value.range(of:"^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*$",options:.regularExpression) != nil
+ }
+ static func inspect(_ url:URL,requireSigned:Bool=false)throws->PackageInfo {
+  let archive=try Archive(url:url,accessMode:.read)
+  var total:UInt64=0
+  var paths=Set<String>()
+  for entry in archive{
+   guard entry.type != .symlink,!entry.path.hasPrefix("/"),!entry.path.contains("\\"),
+         !entry.path.split(separator:"/").contains(".."),entry.uncompressedSize<3000000000-total,
+         paths.insert(entry.path.lowercased()).inserted else{throw StoreError("Неподдерживаемая структура IPA.")}
+   total+=entry.uncompressedSize
+  }
+  let root="Payload/TikTok.app/"
+  func read(_ name:String)throws->Data {
+   guard let entry=archive[root+name],entry.uncompressedSize<=5000000 else{throw StoreError("В IPA нет "+name)}
+   var data=Data()
+   let crc=try archive.extract(entry){data.append($0)}
+   guard crc==entry.checksum else{throw StoreError("Файл IPA повреждён.")}
+   return data
+  }
+  guard archive[root+"Frameworks/UnityTok.dylib"] != nil,
+        let info=try PropertyListSerialization.propertyList(from:read("Info.plist"),format:nil) as? DataMap,
+        let bid=info["CFBundleIdentifier"] as? String,validBundle(bid),
+        let version=info["CFBundleVersion"] as? String,
+        version.range(of:"^[0-9]{1,12}(\\.[0-9]{1,12}){0,2}$",options:.regularExpression) != nil,
+        let executable=info["CFBundleExecutable"] as? String,archive[root+executable] != nil else{throw StoreError("Выбери IPA UnityTok с модулем и данными приложения.")}
+  let embedded=archive[root+"embedded.mobileprovision"] != nil && archive[root+"_CodeSignature/CodeResources"] != nil
+  if requireSigned {
+   guard embedded else{throw StoreError("В файле нет профиля или подписи. Выбери «Подписать» и добавь свой сертификат.")}
+   let profile=try Credentials.decodeProfile(read("embedded.mobileprovision"))
+   guard let ent=profile["Entitlements"] as? DataMap,let app=ent["application-identifier"] as? String,let dot=app.firstIndex(of:".") else{throw StoreError("В профиле не найден App ID.")}
+   let allowed=String(app[app.index(after:dot)...])
+   guard allowed==bid || (allowed.hasSuffix("*") && bid.hasPrefix(String(allowed.dropLast()))) else{throw StoreError("App ID в профиле не подходит для этого IPA.")}
+  }
+  return PackageInfo(file:url,bundle:bid,version:version,signed:embedded)
+ }
+}
+
 enum LocalSigner{
- static func sign(_ ipa:URL,_ p12:Data,_ profile:Data,_ password:String,_ stage:@escaping (String)->Void)throws->(URL,String){
+ static func sign(_ ipa:URL,_ credentials:Credentials,_ stage:@escaping (String)->Void)throws->PackageInfo{
   let fm=FileManager.default
-  var imported:CFArray?
-  let options=[kSecImportExportPassphrase as String:password]
-  guard SecPKCS12Import(p12 as CFData,options as CFDictionary,&imported)==errSecSuccess,
-        let pair=(imported as? [[String:Any]])?.first,let raw=pair[kSecImportItemIdentity as String] else{throw StoreError("Проверь пароль и закрытый ключ в .p12.")}
-  let identity=raw as! SecIdentity
-  var cert:SecCertificate?
-  guard SecIdentityCopyCertificate(identity,&cert)==errSecSuccess,let cert,
-        let a=profile.range(of:Data("<?xml".utf8)),let b=profile.range(of:Data("</plist>".utf8)),a.lowerBound<b.upperBound,
-        let plist=try PropertyListSerialization.propertyList(from:profile[a.lowerBound..<b.upperBound],format:nil) as? DataMap,
-        let expires=plist["ExpirationDate"] as? Date,expires>Date(),
-        let certificates=plist["DeveloperCertificates"] as? [Data],certificates.contains(SecCertificateCopyData(cert) as Data),
-        let ent=plist["Entitlements"] as? DataMap,let identifier=ent["application-identifier"] as? String else{throw StoreError("Профиль просрочен или не соответствует сертификату.")}
-  let match=String(identifier.drop(while:{$0 != "."}).dropFirst())
-  let bid=match.replacingOccurrences(of:"*",with:match=="*" ? "com.zhiliaoapp.musically":"unitytok")
-  guard bid.range(of:"^[A-Za-z0-9.-]{3,160}$",options:.regularExpression) != nil else{throw StoreError("Недопустимый идентификатор профиля.")}
+  _ = try PackageInfo.inspect(ipa)
   let dir=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try fm.createDirectory(at:dir,withIntermediateDirectories:true)
   defer{try? fm.removeItem(at:dir)}
   let key=dir.appendingPathComponent("key.p12"), prov=dir.appendingPathComponent("profile.mobileprovision")
-  try p12.write(to:key,options:.completeFileProtection)
-  try profile.write(to:prov,options:.completeFileProtection)
+  let ent=dir.appendingPathComponent("entitlements.plist")
+  try credentials.container.write(to:key,options:.completeFileProtection)
+  try credentials.profile.write(to:prov,options:.completeFileProtection)
+  try credentials.entitlements.write(to:ent,options:.completeFileProtection)
   let extracted=dir.appendingPathComponent("unpacked")
-  try fm.createDirectory(at:extracted,withIntermediateDirectories:true)
-  let archive=try Archive(url:ipa,accessMode:.read)
-  var total:UInt64=0
-  for entry in archive{
-   guard entry.type != .symlink,!entry.path.hasPrefix("/"),!entry.path.split(separator:"/").contains(".."),entry.uncompressedSize<3000000000-total else{throw StoreError("Неподдерживаемая структура IPA.")}
-   total+=entry.uncompressedSize
-  }
   stage("Распаковка IPA")
   try fm.unzipItem(at:ipa,to:extracted)
   let payload=extracted.appendingPathComponent("Payload")
   let app=payload.appendingPathComponent("TikTok.app")
-  guard fm.fileExists(atPath:app.appendingPathComponent("Info.plist").path) else{throw StoreError("Нет TikTok.app в архиве.")}
-  stage("Подпись приложения")
-  guard Zsign.sign(appPath:app.path,provisionPath:prov.path,p12Path:key.path,p12Password:password,customIdentifier:bid,completion:{_ in}) else{throw StoreError("Не удалось подписать приложение. Проверь профиль и сертификат.")}
+  stage("Подпись на iPhone")
+  guard Zsign.sign(appPath:app.path,provisionPath:prov.path,p12Path:key.path,p12Password:credentials.temporary,
+                   entitlementsPath:ent.path,customIdentifier:credentials.bundle,completion:{_ in}) else{
+   throw StoreError("Ключ и профиль подходят. Не удалось подписать содержимое IPA. Проверь свободное место и исходный файл.")
+  }
   let signed=dir.appendingPathComponent("signed.ipa")
   stage("Упаковка IPA")
   try fm.zipItem(at:payload,to:signed,shouldKeepParent:true,compressionMethod:.deflate)
-  let path=ipa.deletingLastPathComponent().appendingPathComponent("UnityTok-signed.ipa")
+  let info=try PackageInfo.inspect(signed,requireSigned:true)
+  guard info.bundle==credentials.bundle else{throw StoreError("Не удалось применить App ID выбранного профиля.")}
+  let path=fm.temporaryDirectory.appendingPathComponent("UnityTok-signed.ipa")
   if fm.fileExists(atPath:path.path){_ = try fm.replaceItemAt(path,withItemAt:signed)}
   else{try fm.moveItem(at:signed,to:path)}
-  return (path,bid)
+  return PackageInfo(file:path,bundle:info.bundle,version:info.version,signed:true)
  }
 }
-struct InstallView:View{
- @Namespace private var methods
- @Environment(\.accessibilityReduceMotion) private var reduced
- private var motion:Animation{StoreMotion.navigation(reduced)}
+
+private enum Pick:Int,Identifiable {
+ case key,profile,source,ready
+ var id:Int{rawValue}
+}
+private struct SharedIPA:Identifiable{
+ let file:URL
+ var id:URL{file}
+}
+struct InstallView:View {
  @ObservedObject var model:Model
- var archived=false
- @Environment(\.dismiss) var dismiss
+ @Environment(\.accessibilityReduceMotion) private var reduced
+ @Namespace private var methods
+ @State private var mode=0
+ @State private var pick:Pick?
+ @State private var shared:SharedIPA?
  @State private var key:Data?
  @State private var profile:Data?
  @State private var password=""
- @State private var picker=false
- @State private var selectingKey=false
- @State private var working=false
+ @State private var imported:PackageInfo?
+ @State private var result:PackageInfo?
  @State private var status=""
- @State private var signed:URL?
- @State private var sharing=false
- @State private var shareURL:URL?
- @State private var package:LocalPackage?
- @State private var bundle=""
+ @State private var error=false
+ @State private var server:LocalPackage?
+ @State private var transfer:UUID?
  @State private var sent:Double?
- @State private var job:UUID?
- @State private var mode=0
  @State private var instructions=false
- func method(_ id:Int,_ symbol:String,_ title:String)->some View{
-  Button{withAnimation(motion){mode=id;status="";sent=nil;job=nil}}label:{
-   VStack(spacing:8){
-    Image(systemName:symbol).roundType(21).scaleEffect(mode==id && !reduced ? 1.14:1)
-    Text(title).roundType(13).lineLimit(1).minimumScaleFactor(0.7)
-   }.frame(maxWidth:.infinity,minHeight:76).foregroundColor(mode==id ? ink:graphite)
+ private var motion:Animation{StoreMotion.navigation(reduced)}
+ private var ready:Bool{key != nil && profile != nil && (imported != nil || !model.url.isEmpty)}
+ private var active:Bool{model.installing || model.busy}
+ private var progress:Double?{model.fraction ?? sent}
+ var body:some View {
+  VStack(alignment:.leading,spacing:12){
+   Text("Установка").roundType(23,.heavy).padding(.leading,6)
+   HStack(spacing:4){
+    method(0,"iphone","На iPhone")
+    method(1,"square.stack.3d.up.fill","Сервисы")
+    method(2,"doc.fill","Файл")
+   }.disabled(active).padding(5).background(panel,in:RoundedRectangle(cornerRadius:32))
+   VStack(alignment:.leading,spacing:15){
+    if mode==0{certificate}
+    else if mode==1{services}
+    else{files}
+   }.roundType(15,.medium).card().disabled(active).id(mode)
+    .transition(StoreMotion.enter(reduced))
+   if !status.isEmpty || !model.status.isEmpty || model.installing{
+    progressCard.transition(StoreMotion.enter(reduced))
+   }
+   if let result {
+    VStack(alignment:.leading,spacing:12){
+     Label("IPA для установки",systemImage:"shippingbox.fill").roundType(19)
+     Text(result.bundle+" · "+result.version).roundType(14,.medium).foregroundColor(muted)
+     Text("iOS проверит подпись. До конца передачи оставь UnityStore открытым. Для манифеста сервер получит App ID, номер сборки, порт и случайный путь. Сам IPA останется на iPhone.").roundType(14,.medium).foregroundColor(muted)
+     action("Установить на iPhone","arrow.down.to.line"){install(result)}
+     action("Сохранить IPA","square.and.arrow.up",secondary:true){shared=SharedIPA(file:result.file)}
+    }.card().disabled(active).transition(StoreMotion.enter(reduced))
+   }
+  }.animation(motion,value:mode).animation(motion,value:result?.file)
+   .animation(motion,value:model.installing)
+   .sheet(item:$pick){choice in StoreFilePicker{url in
+    pick=nil
+    if let url{receive(url,choice)}
+   }}
+   .sheet(item:$shared){Share(file:$0.file)}
+   .onChange(of:model.version){_ in
+    if !model.installing && imported==nil && transfer==nil{result=nil;status=""}
+   }
+ }
+ func method(_ id:Int,_ symbol:String,_ title:String)->some View {
+  Button{mode=id;if transfer==nil{status="";error=false;sent=nil}}label:{
+   VStack(spacing:6){
+    Image(systemName:symbol).roundType(20).scaleEffect(mode==id && !reduced ? 1.1:1)
+    Text(title).roundType(14).lineLimit(1).minimumScaleFactor(0.7)
+   }.frame(maxWidth:.infinity,minHeight:68).foregroundColor(mode==id ? ink:graphite)
     .background{
-     if mode==id{
-      RoundedRectangle(cornerRadius:22,style:.continuous).fill(graphite).matchedGeometryEffect(id:"method",in:methods)
-     }
+     if mode==id{RoundedRectangle(cornerRadius:27,style:.continuous).fill(graphite).matchedGeometryEffect(id:"tab",in:methods)}
     }
+  }.accessibilityAddTraits(mode==id ? .isSelected:[])
+ }
+ func action(_ title:String,_ symbol:String,secondary:Bool=false,_ run:@escaping ()->Void)->some View {
+  Button(action:run){
+   Label(title,systemImage:symbol).roundType(16).multilineTextAlignment(.center)
+    .padding(.horizontal,10).frame(maxWidth:.infinity,minHeight:54)
+    .foregroundColor(secondary ? graphite:ink).background(secondary ? surface:graphite,in:Capsule())
   }
  }
- func action(_ title:String,_ symbol:String,_ perform:@escaping ()->Void)->some View{
-  Button(action:perform){Label(title,systemImage:symbol).roundType(16).frame(maxWidth:.infinity,minHeight:52).foregroundColor(ink).background(graphite,in:Capsule())}
- }
- var body:some View{
-  ScrollView{
-   VStack(alignment:.leading,spacing:20){
-    HStack{
-     ProductIcon(size:60)
-     VStack(alignment:.leading,spacing:4){
-      Text("UnityTok").roundType(24,.heavy)
-      Text(model.version).roundType(15).foregroundColor(muted)
-     }
-     Spacer()
-     Button{dismiss()}label:{Image(systemName:"xmark").frame(width:44,height:44).background(panel,in:Circle())}.accessibilityLabel("Закрыть")
-    }.arrive(0)
-    Text("Подпись и установка").roundType(25,.heavy).arrive(1)
-    HStack(spacing:8){method(0,"apple.logo","Apple ID");method(1,"checkmark.seal","Сертификат");method(2,"square.and.arrow.up","Файл")}.padding(5).background(panel,in:RoundedRectangle(cornerRadius:26)).arrive(1)
-    if working || !status.isEmpty{
-     VStack(alignment:.leading,spacing:12){
-      let progress=model.fraction ?? sent
-      HStack{
-       Text(model.status.isEmpty ? status:model.status).roundType(15)
-       Spacer()
-       if let value=progress{Text(value,format:.percent.precision(.fractionLength(0))).monospacedDigit().roundType(16)}
-      }
-      if working || progress != nil{StoreWave(value:progress)}
-      if !model.amount.isEmpty{Text(model.amount).foregroundColor(muted).roundType(13)}
-     }.card().transition(StoreMotion.enter(reduced))
-    }
-    ZStack(alignment:.topLeading){
-     VStack(alignment:.leading,spacing:16){
-     if mode==0{
-      Text("Через AltStore Classic").roundType(20)
-      Text("AltStore Classic использует Apple ID для подписи приложения на твоём устройстве. Установи AltServer на компьютер и подключи iPhone.")
-      Label("UnityStore не получает пароль Apple ID. Вводи его только в проверенной версии AltStore или AltServer.",systemImage:"lock.shield").foregroundColor(muted)
-      DisclosureGroup(isExpanded:$instructions.animation(motion)){
-       VStack(alignment:.leading,spacing:15){
-        guide(1,"Установи AltServer на компьютер. На Windows также понадобится iTunes. Выбери инструкцию для своей системы.")
-        HStack(spacing:8){
-         guideLink("Windows","windows")
-         guideLink("macOS","macos")
-        }
-        guide(2,"Подключи разблокированный iPhone по USB и подтверди доверие к компьютеру. Для работы по Wi-Fi включи синхронизацию в Finder или iTunes.")
-        guide(3,"В меню AltServer выбери Install AltStore и свой iPhone. Введи Apple ID в AltServer для подписи AltStore Classic.")
-        guide(4,"Открой «Настройки → Основные → VPN и управление устройством». Проверь профиль своей учётной записи и подтверди доверие. Если iOS требует режим разработчика, включи его в разделе «Конфиденциальность и безопасность» и перезагрузи iPhone.")
-        guide(5,"Оставь AltServer запущенным. Вернись сюда и нажми «Открыть в AltStore Classic». Подтверди установку UnityTok. Если ссылка не открывается, сохрани IPA во вкладке «Файл» и выбери его через «+» на вкладке My Apps в AltStore.")
-        guide(6,"Следи за сроком действия подписи в My Apps. Обновляй её через Refresh All при доступном AltServer.")
-       }.padding(.top,14)
-      }label:{Label("Как установить через Apple ID",systemImage:"book.fill").roundType(16)}
-      action("Открыть в AltStore Classic","arrow.up.right"){altstore()}
-     }else if mode==1{certificate}else{
-      Text("Экспорт IPA").roundType(20)
-      Text("Сохрани IPA в «Файлы» или отправь в приложение для подписи.").foregroundColor(muted)
-      action("Поделиться IPA","square.and.arrow.up"){prepare(false)}
-      if !archived{
-      Divider()
-      Text("Если загрузка прервалась, бот пришлёт IPA или прямую ссылку на стабильную версию.").foregroundColor(muted)
-      Link(destination:URL(string:"https://t.me/unitytokbot?start=ipa")!){
-       Label("Получить IPA через Telegram",systemImage:"paperplane.fill")
-        .roundType(15).multilineTextAlignment(.center).padding(.horizontal,12)
-        .frame(maxWidth:.infinity,minHeight:52).foregroundColor(graphite)
-        .overlay(Capsule().stroke(graphite.opacity(0.55)))
-      }
-      }
-     }
-     }.roundType(15,.medium).card().id(mode)
-      .transition(StoreMotion.page(reduced,leading:mode==0)).zIndex(Double(mode)+1)
-    }.animation(motion,value:mode).arrive(2)
-   }.padding(18).disabled(working).buttonStyle(ElasticButton())
-    .animation(motion,value:working || !status.isEmpty)
-    .animation(motion,value:signed)
-    .animation(motion,value:key != nil)
-    .animation(motion,value:profile != nil)
-  }.background(Color.black.ignoresSafeArea()).preferredColorScheme(.dark).tint(graphite).foregroundColor(.white)
-   .interactiveDismissDisabled(working)
-   .sheet(isPresented:$sharing){if let url=shareURL{Share(file:url)}}
-   .sheet(isPresented:$picker){
-    StoreFilePicker{url in
-     picker=false
-     guard let url else{return}
-     let ext=selectingKey ? "p12":"mobileprovision"
-     guard url.pathExtension.lowercased()==ext else{status="Выбери файл ."+ext;return}
-     let urls=[url]
-     working=true
-     status="Импорт файлов…"
-     Task{
-      defer{working=false}
-      do{
-       let files=try await Task.detached(priority:.userInitiated){try Self.readFiles(urls)}.value
-       if let value=files["p12"]{key=value;password=""}
-       if let value=files["mobileprovision"]{profile=value}
-       signed=nil;status=""
-      }catch{status=error.localizedDescription}
-     }
-    }
-   }
- }
- nonisolated static func readFiles(_ urls:[URL]) throws -> [String:Data]{
-  var files=[String:Data]()
-  for url in urls{
-   let ext=url.pathExtension.lowercased()
-   guard ["p12","mobileprovision"].contains(ext),files[ext]==nil else{throw StoreError("Поддерживаются сертификат .p12 и профиль .mobileprovision. Выбери по одному файлу каждого типа.")}
-   let access=url.startAccessingSecurityScopedResource()
-   defer{if access{url.stopAccessingSecurityScopedResource()}}
-   var issue:NSError?
-   var contents:Data?
-   NSFileCoordinator().coordinate(readingItemAt:url,options:[],error:&issue){local in
-    guard let handle=try? FileHandle(forReadingFrom:local) else{return}
-    defer{try? handle.close()}
-    contents=try? handle.read(upToCount:5000001)
-   }
-   if let issue{throw issue}
-   guard let data=contents,!data.isEmpty,data.count<=5000000 else{throw StoreError("Проверь доступ к файлу и его размер (до 5 МБ). Попробуй сохранить его на iPhone.")}
-   files[ext]=data
+ func picker(_ kind:Pick,_ title:String,_ symbol:String,_ selected:Bool=false)->some View {
+  Button{pick=kind}label:{
+   HStack(spacing:12){
+    Image(systemName:selected ? "checkmark.circle.fill":symbol).roundType(20).foregroundColor(graphite).frame(width:24)
+    Text(title).roundType(15).multilineTextAlignment(.leading)
+    Spacer(minLength:0)
+    Image(systemName:"chevron.right").roundType(13).foregroundColor(muted)
+   }.padding(.horizontal,14).frame(minHeight:56).background(surface,in:RoundedRectangle(cornerRadius:12))
   }
-  return files
  }
  var certificate:some View{
-  VStack(alignment:.leading,spacing:14){
-   Text("Подпись на iPhone").roundType(20)
-   ForEach(["p12","mobileprovision"],id:\.self){ext in
-    let ready=ext=="p12" ? key != nil : profile != nil
-    Button{selectingKey=ext=="p12";picker=true}label:{
-     HStack{Image(systemName:ready ? "checkmark.circle.fill":"folder.fill")
-      Text((ready ? "Заменить .":"Выбрать .")+ext).minimumScaleFactor(0.75)
-      Spacer();Image(systemName:"chevron.right")
-     }.padding(14).background(.white.opacity(0.07),in:RoundedRectangle(cornerRadius:15))
+  Group{
+   HStack{
+    BadgeIcon(icon:"signature")
+    VStack(alignment:.leading,spacing:2){
+     Text("Свой сертификат").roundType(19,.heavy)
+     Text("Локальная подпись").foregroundColor(muted).roundType(14,.medium)
     }
    }
-   SecureField("Пароль .p12",text:$password).padding(14).background(.black.opacity(0.4),in:RoundedRectangle(cornerRadius:15))
-   Text("Ключ, профиль и пароль обрабатываются на iPhone. Для установки требуется действующий профиль для этого устройства. Подписанный IPA содержит профиль.").font(.footnote)
-   action("Скачать и подписать","signature"){prepare(true)}.opacity(key==nil || profile==nil ? 0.4:1).disabled(key==nil || profile==nil)
-   if let signed{
-    action("Установить на iPhone","iphone"){install(signed)}
-    Button("Сохранить подписанный IPA"){shareURL=signed;sharing=true}
-    Text("Установщик iOS получит локальный адрес IPA через HTTPS-манифест UnityStore. На сервер передаются идентификатор приложения, порт и одноразовый путь. Оставь магазин открытым до завершения.").font(.footnote)
+   VStack(spacing:3){
+    picker(.source,imported==nil ? "UnityTok "+model.version+" · Сменить IPA":"Файл · "+(imported?.file.lastPathComponent ?? ""),"shippingbox",imported != nil)
+    picker(.key,key==nil ? "Сертификат .p12 или .pfx":"Заменить сертификат","key.fill",key != nil)
+    picker(.profile,profile==nil ? "Профиль .mobileprovision":"Заменить профиль","doc.badge.gearshape",profile != nil)
+   }.clipShape(RoundedRectangle(cornerRadius:24))
+   if imported != nil {
+    Button("Вернуться к версии из магазина"){discardImported();reset()}.frame(minHeight:44)
+   }
+   SecureField("Пароль сертификата",text:$password).textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
+    .padding(16).background(canvas,in:RoundedRectangle(cornerRadius:18))
+    .overlay(RoundedRectangle(cornerRadius:18).stroke(highlight,lineWidth:1))
+   Text("Если пароля нет, оставь поле пустым. Ключ и пароль обрабатываются на iPhone.").roundType(14,.medium).foregroundColor(muted)
+   action(imported != nil || model.file != nil ? "Подписать IPA":"Скачать и подписать","signature"){sign()}.disabled(!ready)
+   if result==nil{
+    Button{pick = .ready}label:{Label("Уже есть подписанный IPA",systemImage:"checkmark.seal").frame(maxWidth:.infinity,minHeight:44)}.foregroundColor(graphite)
    }
   }
  }
- func guide(_ number:Int,_ text:String)->some View{
-  HStack(alignment:.top,spacing:10){
-   Text(String(number)).roundType(14).foregroundColor(ink).frame(width:26,height:26).background(graphite,in:Circle())
-   Text(text).roundType(15,.medium).fixedSize(horizontal:false,vertical:true)
+ var progressCard:some View{
+  VStack(alignment:.leading,spacing:10){
+   HStack{
+    Image(systemName:error ? "exclamationmark.triangle.fill":active || transfer != nil ? "arrow.down.circle.fill":"info.circle.fill")
+    Text(model.status.isEmpty ? status:model.status).roundType(15).fixedSize(horizontal:false,vertical:true)
+    Spacer(minLength:0)
+    if let value=progress{Text(value,format:.percent.precision(.fractionLength(0))).monospacedDigit().roundType(15)}
+   }
+   if model.installing || transfer != nil || progress != nil{StoreWave(value:progress)}
+   if !model.amount.isEmpty{Text(model.amount).roundType(14).foregroundColor(muted)}
+   if transfer != nil{Button("Завершить передачу"){stop();status="Передача остановлена"}.frame(minHeight:44)}
+  }.foregroundColor(error ? Color(red:1,green:0.76,blue:0.69):graphite).card(surface)
+ }
+ var services:some View{
+  Group{
+   Text("SideStore").roundType(21,.heavy)
+   Text("Для настроенного SideStore включи LocalDevVPN. Первичная настройка требует компьютера.").foregroundColor(muted)
+   action("Открыть в SideStore","arrow.up.forward"){handoff("sidestore")}.disabled(model.url.isEmpty)
+   Link("Настроить SideStore",destination:URL(string:"https://docs.sidestore.io/docs/installation/install")!).frame(minHeight:44)
+   Divider()
+   Text("AltStore Classic").roundType(21,.heavy)
+   Text("Оставь AltServer на компьютере включённым. UnityStore не запрашивает пароль Apple ID.").foregroundColor(muted)
+   action("Открыть в AltStore","apple.logo",secondary:true){handoff("altstore-classic")}.disabled(model.url.isEmpty)
+   DisclosureGroup(isExpanded:$instructions.animation(motion)){
+    VStack(alignment:.leading,spacing:12){
+     Text("Установи AltServer по инструкции для своей системы, подключи iPhone по USB и подтверди доверие к компьютеру.")
+     HStack{guideLink("Windows","windows");guideLink("macOS","macos")}
+     Text("Выбери Install AltStore в меню AltServer, укажи iPhone и войди через Apple ID. Подтверди доверие к профилю на iPhone. Если iOS попросит, включи режим разработчика.")
+     Text("Открой UnityTok через кнопку выше или выбери сохранённый IPA через «+» в My Apps.")
+    }.padding(.top,10)
+   }label:{Label("Как настроить AltStore",systemImage:"book.closed.fill")}
+   Text("Обе кнопки передают ссылку на UnityTok "+model.version+" из магазина. Для своего файла используй меню «Поделиться».").foregroundColor(muted).roundType(14,.medium)
+  }
+ }
+ var files:some View{
+  Group{
+   Text("Файл на iPhone").roundType(21,.heavy)
+   Text("Выбирай только IPA UnityTok из источника, которому доверяешь. Для своего файла проверяется структура, но не происхождение.").foregroundColor(muted)
+   VStack(spacing:3){
+    picker(.source,"Выбрать IPA для подписи","doc.badge.plus")
+    picker(.ready,"Установить подписанный IPA","checkmark.seal")
+   }.clipShape(RoundedRectangle(cornerRadius:24))
+   if let imported{action("Поделиться своим IPA","square.and.arrow.up",secondary:true){shared=SharedIPA(file:imported.file)}}
+   Divider()
+   Text("Из магазина").roundType(19,.heavy)
+   action("Сохранить UnityTok "+model.version,"square.and.arrow.up"){exportIPA()}.disabled(model.url.isEmpty)
+   if model.historical==nil {
+    Link(destination:URL(string:"https://t.me/unitytokbot?start=ipa")!){
+     Label("Получить IPA в Telegram",systemImage:"paperplane.fill").roundType(15).frame(maxWidth:.infinity,minHeight:48).background(surface,in:Capsule())
+    }
+   }
+  }
+ }
+ func handoff(_ scheme:String){
+  var c=URLComponents()
+  c.scheme=scheme;c.host="install"
+  var q=[URLQueryItem(name:"url",value:model.url)]
+  if scheme=="altstore-classic",model.digest.hasPrefix("sha256:"){q.append(URLQueryItem(name:"sha256",value:String(model.digest.dropFirst(7))))}
+  c.queryItems=q
+  guard let url=c.url else{return}
+  UIApplication.shared.open(url,options:[:]){ok in
+   if !ok{fail("Приложение не открылось. Проверь его установку или сохрани IPA во вкладке «Файл».")}
   }
  }
  func guideLink(_ label:String,_ platform:String)->some View{
@@ -311,53 +409,118 @@ struct InstallView:View{
    Label(label,systemImage:"arrow.up.right").roundType(14).frame(maxWidth:.infinity,minHeight:44).background(.white.opacity(0.08),in:Capsule())
   }
  }
- func altstore(){
-  var c=URLComponents(string:"altstore-classic://install")
-  var q=[URLQueryItem(name:"url",value:model.url)]
-  if model.digest.hasPrefix("sha256:"){q.append(URLQueryItem(name:"sha256",value:String(model.digest.dropFirst(7))))}
-  c?.queryItems=q
-  guard !model.url.isEmpty,let u=c?.url else{status="Сначала проверь обновления.";return}
-  UIApplication.shared.open(u,options:[:]){ok in if !ok{status="Установи AltStore Classic и настрой AltServer или передай IPA через вкладку «Файл»."}}
+
+ func stop(){
+  server?.listener.cancel()
+  transfer=nil;server=nil;model.installing=false;sent=nil
  }
- func prepare(_ sign:Bool){
-  sent=nil;working=true;status="Подготовка IPA"
+ func fail(_ message:String){
+  stop();error=true;status=message
+ }
+ func reset(){
+  stop();result=nil;status="";error=false
+ }
+ func discardImported(){
+  if let imported{try? FileManager.default.removeItem(at:imported.file)}
+  imported=nil
+ }
+ func receive(_ url:URL,_ choice:Pick){
+  reset();model.installing=true;status="Проверка файла"
   Task{
-   defer{working=false}
+   defer{model.installing=false}
    do{
-    if model.file==nil{try await model.download()}
-    guard let file=model.file else{throw StoreError("Не удалось открыть IPA")}
-    if sign,let key,let profile{
-     status="Подпись и упаковка. Не закрывай UnityStore."
-     let secret=password;password=""
-     let result=try await Task.detached{try LocalSigner.sign(file,key,profile,secret){label in
-      DispatchQueue.main.async{if working{status=label}}
-     }}.value
-     signed=result.0;bundle=result.1;self.key=nil;self.profile=nil;status="IPA подписан"
-    }else{shareURL=file;status="";sharing=true}
-   }catch{status=error.localizedDescription}
+    let ext=url.pathExtension.lowercased()
+    if choice == .key || choice == .profile{
+     let isKey=choice == .key
+     guard isKey ? ["p12","pfx"].contains(ext):ext=="mobileprovision" else{
+      throw StoreError(isKey ? "Выбери .p12 или .pfx.":"Выбери .mobileprovision.")
+     }
+     let data=try await Task.detached(priority:.userInitiated){()->Data in
+      defer{try? FileManager.default.removeItem(at:url)}
+      let handle=try FileHandle(forReadingFrom:url)
+      defer{try? handle.close()}
+      guard let data=try handle.read(upToCount:5000001),!data.isEmpty,data.count<=5000000 else{throw StoreError("Проверь размер файла. Максимум 5 МБ.")}
+      if !isKey{_ = try Credentials.decodeProfile(data)}
+      return data
+     }.value
+     if isKey{key=data}else{profile=data}
+     status=""
+    }else{
+     guard ext=="ipa" else{throw StoreError("Выбери файл .ipa.")}
+     let signed=choice == .ready
+     let info=try await Task.detached(priority:.userInitiated){try PackageInfo.inspect(url,requireSigned:signed)}.value
+     discardImported()
+     imported=info
+     if signed{
+      result=info;status="В архиве есть профиль. Подтверди установку ниже."
+     }else{mode=0;status="Выбран "+url.lastPathComponent}
+    }
+   }catch{try? FileManager.default.removeItem(at:url);fail(error.localizedDescription)}
   }
  }
- func install(_ file:URL){
+ func exportIPA(){
+  model.installing=true;status="Подготовка IPA";error=false;sent=nil
+  Task{
+   defer{model.installing=false}
+   do{let file=try await model.obtain();shared=SharedIPA(file:file);status=""}
+   catch{fail(error.localizedDescription)}
+  }
+ }
+ func sign(){
+  guard let key,let profile,ready else{return}
+  reset()
+  model.installing=true;status="Проверка сертификата и профиля"
+  let secret=password
+  Task{
+   defer{model.installing=false}
+   do{
+    let pair=try await Task.detached(priority:.userInitiated){try Credentials.prepare(key,profile,secret)}.value
+    status="Профиль до "+pair.expiry.formatted(date:.numeric,time:.omitted)
+    let file:URL
+    if let imported{file=imported.file}else{file=try await model.obtain()}
+    let info=try await Task.detached(priority:.userInitiated){try LocalSigner.sign(file,pair){message in
+     DispatchQueue.main.async{if model.installing{status=message}}
+    }}.value
+    self.key=nil;self.profile=nil;password=""
+    result=info;status="IPA подписан. Теперь его можно установить."
+   }catch{fail(error.localizedDescription)}
+  }
+ }
+ func install(_ info:PackageInfo){
+  stop();error=false
   do{
-   let server=try LocalPackage(file);package=server
-   let id=UUID();job=id;sent=nil;status="Ожидание подтверждения iOS"
-   server.onTransfer={bytes,total in
+   let package=try LocalPackage(info.file)
+   let id=UUID()
+   transfer=id;server=package;status="Ожидание подтверждения iOS";model.installing=true
+   let serverKey=package.key
+   package.onTransfer={bytes,total in
     DispatchQueue.main.async{
-     guard job==id else{return}
+     guard transfer==id else{return}
      let ratio=Double(bytes)/Double(total)
      if let last=sent,ratio<last+0.005 && ratio<1{return}
-     sent=ratio
-     status=bytes==total ? "Файл передан. Проверь установку на экране «Домой».":"Передача файла в iOS"
+     sent=ratio;status="Передача файла в iOS"
+     if bytes==total{
+      status="Файл передан. Проверь результат установки на экране «Домой»."
+      transfer=nil;model.installing=false
+      DispatchQueue.main.asyncAfter(deadline:.now()+20){if server?.key==serverKey{stop()}}
+     }
     }
    }
-   server.start(bundle:bundle){url in DispatchQueue.main.async{
-    guard let url else{status="Не удалось открыть локальный порт.";return}
-    UIApplication.shared.open(url,options:[:]){ok in status=ok ? "Подтверди установку в iOS. Если система отклонит установку, сохрани подписанный IPA.":"iOS не открыла установщик. Сохрани подписанный IPA."}
+   package.start(bundle:info.bundle,version:info.version){url in DispatchQueue.main.async{
+    guard transfer==id else{return}
+    guard let url else{fail("Не удалось открыть локальный порт.");return}
+    UIApplication.shared.open(url,options:[:]){ok in
+     guard transfer==id,sent==nil else{return}
+     if ok{status="Подтверди установку в iOS. Оставь UnityStore открытым."}
+     else{fail("iOS не открыла установщик. Сохрани IPA через «Файлы».")}
+    }
    }}
-  }catch{status=error.localizedDescription}
+   DispatchQueue.main.asyncAfter(deadline:.now()+90){
+    if transfer==id,sent==nil{fail("iOS не запросила файл. Повтори попытку или сохрани подписанный IPA.")}
+   }
+  }catch{fail(error.localizedDescription)}
  }
 }
-
 private struct StoreFilePicker:UIViewControllerRepresentable {
  let receive:(URL?)->Void
  func makeCoordinator()->Delegate{Delegate(receive)}
@@ -398,19 +561,20 @@ struct StoreWave:View {
     let oscillation=CGFloat((1.0-cos(time*Double.pi))*0.5)
     let start:CGFloat=value==nil ? (w-length)*oscillation:0
     var line=Path()
-    line.move(to:CGPoint(x:3,y:mid));line.addLine(to:CGPoint(x:w+3,y:mid))
+    if start>10 {line.move(to:CGPoint(x:3,y:mid));line.addLine(to:CGPoint(x:start-5,y:mid))}
+    if start+length+9<w{line.move(to:CGPoint(x:start+length+11,y:mid));line.addLine(to:CGPoint(x:w+3,y:mid))}
     context.stroke(line,with:.color(.white.opacity(0.13)),style:StrokeStyle(lineWidth:4,lineCap:.round))
     var wave=Path()
     for i in 0...max(1,Int(ceil(length))){
      let x=min(CGFloat(i),length)
-     let amplitude=min(5,min(x,length-x)*0.7)
+     let amplitude:CGFloat=value==1 ? 0:min(4,min(x,length-x)*0.7)
      let angle=Double(x)*0.261799388-time*6.283185307
      let y:CGFloat=mid+amplitude*CGFloat(sin(angle))
      let point=CGPoint(x:start+x+3,y:y)
      if i==0{wave.move(to:point)}else{wave.addLine(to:point)}
     }
     context.stroke(wave,with:.color(graphite),style:StrokeStyle(lineWidth:4,lineCap:.round,lineJoin:.round))
-    let dot=CGRect(x:start+length,y:mid-3,width:6,height:6)
+    let dot=CGRect(x:w+1,y:mid-2,width:4,height:4)
     context.fill(Path(ellipseIn:dot),with:.color(.white))
  }
 }

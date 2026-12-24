@@ -1,0 +1,22 @@
+import assert from "node:assert/strict";
+import {readFileSync as read} from "node:fs";
+const js=read("UnityStore/worker.mjs","utf8").replace(/import .*?;/,"class DurableObject{}");
+const {default: worker}=await import("data:text/javascript;base64,"+Buffer.from(js).toString("base64"));
+const env={LIMIT:{limit:async()=>({success:true})},DB:{getByName:()=>({fetch:()=>new Response("unexpected")})}};
+const query="https://example.org/install.plist?p=12345&k=3069af71-958d-4284-a231-369d89418d9c&b=com.example.app";
+for(const version of ["482034","1.2.3","1"]){
+ const r=await worker.fetch(new Request(query+"&v="+version),env);
+ assert.equal(r.status,200);
+ assert.ok((await r.text()).includes("<key>bundle-version</key><string>"+version+"</string>"));
+}
+for(const v of ["<","1.2.3.4","../1","1a"]){
+ assert.equal((await worker.fetch(new Request(query+"&v="+encodeURIComponent(v)),env)).status,400);
+}
+assert.equal((await worker.fetch(new Request(query),env)).status,200);
+for(const p of ["reviews","review","vote","deleteReview","pin","privacy"]){
+ assert.equal((await worker.fetch(new Request("https://example.org/"+p,{method:"POST"}),env)).status,404);
+}
+const app=["Store","Install"].map(n=>read("UnityStore/"+n+".swift","utf8")).join("\n");
+assert.doesNotMatch(app,/ReviewPanel|loadReviews|HistoricalInstall|\.product\b|отзыв/i);
+for(const key of ["sidestore","altstore-classic","mobileprovision","pfx","USPrepare","CFBundleVersion","StoreWave","start=login","start=ipa"]) assert.ok(app.includes(key),key);
+console.log("Manifest, backwards compatibility, removed endpoints & client checks OK");

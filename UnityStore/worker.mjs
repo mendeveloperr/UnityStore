@@ -5,15 +5,17 @@ export default {async fetch(r,e){
  const path=new URL(r.url).pathname;
  if(path==="/install.plist" && r.method==="GET"){
   const q=new URL(r.url).searchParams;
+  const version=q.get("v")??"481032";
+  if(!/^[0-9]{1,12}(\.[0-9]{1,12}){0,2}$/.test(version))return json({},400);
   const port=Number(q.get("p")),key=q.get("k")||"",bid=q.get("b")||"";
   if(!Number.isInteger(port)||port<1024||port>65535||!/^[a-f0-9-]{36}$/.test(key)||!/^[a-zA-Z0-9.-]{3,160}$/.test(bid))return json({},400);
   const local="http://127.0.0.1:"+port+"/"+key+".ipa";
-  return new Response('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>items</key><array><dict><key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>'+local+'</string></dict></array><key>metadata</key><dict><key>bundle-identifier</key><string>'+bid+'</string><key>bundle-version</key><string>481032</string><key>kind</key><string>software</string><key>title</key><string>UnityTok</string></dict></dict></array></dict></plist>',{headers:{"Content-Type":"application/xml","Cache-Control":"no-store"}});
+  return new Response('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>items</key><array><dict><key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>'+local+'</string></dict></array><key>metadata</key><dict><key>bundle-identifier</key><string>'+bid+'</string><key>bundle-version</key><string>'+version+'</string><key>kind</key><string>software</string><key>title</key><string>UnityTok</string></dict></dict></array></dict></plist>',{headers:{"Content-Type":"application/xml","Cache-Control":"no-store"}});
  }
  if(path==="/telegram"){
   if(!e.HOOK || r.headers.get("X-Telegram-Bot-Api-Secret-Token")!==e.HOOK)return json({},403);
  }else if(!(await e.LIMIT.limit({key:r.headers.get("cf-connecting-ip")||"unknown"})).success)return json({},429);
- if(!["/latest","/login","/me","/profile","/publish","/reviews","/review","/pin","/vote","/deleteReview","/privacy","/telegram"].includes(path))return json({},404);
+ if(!["/latest","/login","/me","/profile","/publish","/telegram"].includes(path))return json({},404);
  if(path!=="/latest" && r.method!=="POST")return json({},405);
  if(Number(r.headers.get("content-length")||1)>32000)return json({},413);
  return e.DB.getByName("main").fetch(r);
@@ -21,7 +23,11 @@ export default {async fetch(r,e){
 export class Store extends DurableObject{
  async fetch(r){
  const db=this.ctx.storage, path=new URL(r.url).pathname;
- const latest=async()=>await db.get("latest")||{version:"1.1.7",build:200,url:"https://github.com/mendeveloperr/UnityTok-Source/releases/download/v1.1.7/UnityTok-1.1.7-release.ipa",sha:"sha256:46093b356626c1b799af83bea0c6b94200654fda71c3c8fd0e4a54c8e0a85a37"};
+ const latest=async()=>{
+  const saved=await db.get("latest");
+  if(saved && saved.build>=221)return saved;
+  return {version:"1.1.9",build:221,url:"https://github.com/mendeveloperr/UnityTok-Source/releases/download/v1.1.9/UnityTok-1.1.9-release.ipa",sha:"sha256:4440772be580de9d1aa41e2bd6e2b73e175dcc2fecbe3ec0bc0d5c649a97bf9a"};
+ };
  const stable=async()=>{
   const manual=await latest();
   const choose=item=>{
@@ -38,7 +44,7 @@ export class Store extends DurableObject{
    const asset=release.assets?.find(a=>a.name==="UnityTok-"+v+"-release.ipa");
    if(asset && !release.prerelease && /^\d+\.\d+\.\d+$/.test(v)){
     const parts=v.split(".").map(Number);
-    const item={version:v,build:200+((parts[0]*100+parts[1]*10+parts[2])-117)*10,url:asset.browser_download_url,sha:asset.digest||""};
+    const item={version:v,build:v==="1.1.9"?221:200+((parts[0]*100+parts[1]*10+parts[2])-117)*10,url:asset.browser_download_url,sha:asset.digest||""};
     await db.put("cache",{item,until:Date.now()+90000});
     return json(choose(item));
    }
@@ -93,7 +99,7 @@ export class Store extends DurableObject{
      }
     }catch{}
    }
-   const tokButton={text:"Последняя версия UnityTok",url:"https://github.com/mendeveloperr/UnityTok-Source/releases/latest"};
+   const tokButton={text:"Последняя версия UnityTok "+release.version,url:"https://github.com/mendeveloperr/UnityTok-Source/releases/latest"};
    const storeButton={text:"Скачать UnityStore"+(store?" "+store.version:""),url:store?.url||storeRoot+"/latest"};
    const item=await db.get(key);
    if(item?.url===release.url && item.file){
@@ -136,13 +142,13 @@ export class Store extends DurableObject{
   const releaseGuide=[
    "Чтобы бот выдавал сам IPA, пришли файл UnityTok-1.1.7-release.ipa с подписью <code>/ipa 1.1.7</code>. Подставь номер текущего стабильного релиза. Пока файла нет, бот выдаёт ссылку.",
    "<b>Стабильная версия</b>",
-   '1. Открой <a href="https://github.com/mendeveloperr/UnityTok-Source/releases/new">новый релиз GitHub</a>. Для примера 1.1.8 укажи тег <code>v1.1.8</code> и прикрепи <code>UnityTok-1.1.8-release.ipa</code>.',
+   '1. Открой <a href="https://github.com/mendeveloperr/UnityTok-Source/releases/new">новый релиз GitHub</a>. Для примера 1.1.9 укажи тег <code>v1.1.9</code> и прикрепи <code>UnityTok-1.1.9-release.ipa</code>.',
    "2. Опубликуй как Latest без отметки Pre-release. UnityStore проверяет GitHub автоматически. Подожди до пяти минут и нажми «Настройки → Проверить сейчас».",
    "<b>Ручная публикация</b>",
    "Если автоматическое обновление не появилось, отправь команду. Она меняет ссылку в магазине, файл на GitHub не загружает.",
-   "• Сборка — число из CLD_BUILD в src/Core/CLDVersion.h стабильной сборки. Для 1.1.7 это 200, для 1.1.8 запланировано 210.\n• Версия — тег без v.\n• Ссылка — в Assets скопируй адрес самого IPA, не страницы релиза.",
-   "Пример для 1.1.8 после публикации",
-   "<code>/release 210 | 1.1.8 | https://github.com/mendeveloperr/UnityTok-Source/releases/download/v1.1.8/UnityTok-1.1.8-release.ipa</code>"
+   "• Сборка — число из CLD_BUILD в src/Core/CLDVersion.h стабильной сборки. Для 1.1.7 это 200, для 1.1.8 это 210, для 1.1.9 это 221.\n• Версия — тег без v.\n• Ссылка — в Assets скопируй адрес самого IPA, не страницы релиза.",
+   "Пример для 1.1.9 после публикации",
+   "<code>/release 221 | 1.1.9 | https://github.com/mendeveloperr/UnityTok-Source/releases/download/v1.1.9/UnityTok-1.1.9-release.ipa</code>"
   ].join("\n\n");
   if(cmd==="/admin")return say("<b>UnityStore · Управление</b>\n\n"+accessGuide+"\n\n"+releaseGuide);
   if(["/ban","/unban"].includes(cmd) && (!/^[1-9]\d{3,15}$/.test(id)||id===owner||text.split(/\s+/).length!==2))return say(accessGuide);
@@ -156,25 +162,6 @@ export class Store extends DurableObject{
   }
   return json({});
  }
- const listReviews=async viewer=>{
-  const rows=await db.list({prefix:"review:",reverse:true,limit:100});
-  if(viewer)for(const id of await db.get("mine:"+viewer)||[]){
-   if(!rows.has(id)){const item=await db.get(id);if(item)rows.set(id,item);}
-  }
-  const pins=await db.list({prefix:"pinned:"});
-  for(const id of pins.values()){
-   if(!rows.has(id)){const item=await db.get(id);if(item)rows.set(id,item);}
-  }
-  const votes=viewer?await db.list({prefix:"vote:"+viewer+":"}):new Map();
-  const items=[...rows].map(([id,row])=>({
-   id,stars:row.stars,text:row.text,name:row.name,username:row.hidden?"":row.username,mine:viewer===row.author,
-   likes:row.likes||0,dislikes:row.dislikes||0,pinned:row.pinned||0,ownerLiked:!!row.ownerLiked,
-   vote:votes.get("vote:"+viewer+":"+id)||0
-  }));
-  items.sort((a,b)=>b.pinned-a.pinned || b.id.localeCompare(a.id));
-  return json({items});
- };
- if(path==="/reviews"&&!r.headers.get("authorization"))return listReviews(null);
  let uid,token;
  if(path==="/login"){
   const key="otp:"+await hash(String(b.code).trim().toLowerCase());
@@ -189,55 +176,9 @@ export class Store extends DurableObject{
  if(await db.get("ban:"+uid))return json({},403);
  if(token)await db.put("session:"+await hash(token),{uid,until:Date.now()+2592000000});
  if(path==="/login"||path==="/me")return json({uid,admin:uid===owner,token});
- if(path==="/reviews")return listReviews(uid);
- const mine="mine:"+uid;
- const privacy="privacy:"+uid;
- if(path==="/privacy"){
-  if(typeof b.hidden!=="boolean")return json({},400);
-  await db.transaction(async tx=>{
-   await tx.put(privacy,b.hidden);
-   for(const key of await tx.get(mine)||[]){
-    const row=await tx.get(key);
-    if(row)await tx.put(key,{...row,hidden:b.hidden});
-   }
-  });
-  return json({hidden:b.hidden});
- }
- if(["/deleteReview","/vote","/pin"].includes(path)){
-  if(typeof b.id!=="string"||!/^review:[0-9]+:[a-f0-9-]{36}$/.test(b.id))return json({},400);
-  return db.transaction(async tx=>{
-   const row=await tx.get(b.id);
-   if(!row)return json({},404);
-   if(path==="/pin"){
-    if(uid!==owner)return json({},403);
-    if(typeof b.pin!=="boolean")return json({},400);
-    row.pinned=b.pin?Date.now():0;
-    if(b.pin)await tx.put("pinned:"+b.id,b.id);else await tx.delete("pinned:"+b.id);
-    await tx.put(b.id,row);
-    return json({ok:true});
-   }
-   if(path==="/vote"){
-    if(![-1,0,1].includes(b.vote))return json({},400);
-    const key="vote:"+uid+":"+b.id;
-    const prev=await tx.get(key)||0;
-    row.likes=Math.max(0,(row.likes||0)+Number(b.vote===1)-Number(prev===1));
-    row.dislikes=Math.max(0,(row.dislikes||0)+Number(b.vote===-1)-Number(prev===-1));
-    if(uid===owner)row.ownerLiked=b.vote===1;
-    if(b.vote)await tx.put(key,b.vote);else await tx.delete(key);
-    await tx.put(b.id,row);
-    return json({ok:true});
-   }
-   if(uid!==owner&&row.author!==uid)return json({},403);
-   await tx.delete("pinned:"+b.id);
-   const index="mine:"+row.author;
-   await tx.put(index,(await tx.get(index)||[]).filter(key=>key!==b.id));
-   await tx.delete(b.id);
-   return json({ok:true});
-  });
- }
- if(path==="/profile"||path==="/review"){
+ if(path==="/profile"){
   let identity=await db.get("author:"+uid);
-  if(!identity||path==="/profile"){
+  {
    try{
     const reply=await fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/getChat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat_id:uid}),signal:AbortSignal.timeout(3500)});
     const chat=(await reply.json()).result;
@@ -248,18 +189,7 @@ export class Store extends DurableObject{
    }catch{}
   }
   const {name,username}=identity||{name:"Участник",username:""};
-  if(path==="/profile")return json({uid,name,username,hidden:(await db.get(privacy))!==false});
-  const stars=b.stars,text=typeof b.text==="string"?b.text.trim():"";
-  if(!Number.isInteger(stars)||stars<1||stars>5||!text||[...text].length>500)return json({},400);
-  const id="review:"+Date.now()+":"+crypto.randomUUID();
-  return db.transaction(async tx=>{
-   const keys=await tx.get(mine)||[];
-   if(keys.length>=2)return json({},409);
-   const hidden=(await tx.get(privacy))!==false;
-   await tx.put(id,{author:uid,stars,text,name,username,hidden});
-   await tx.put(mine,[...keys,id]);
-   return json({ok:true});
-  });
+  return json({uid,name,username});
  }
  if(uid!==owner)return json({},403);
  if(path==="/publish"&&await publish(Number(b.build),String(b.version||""),String(b.url||"")))return json({ok:true});
