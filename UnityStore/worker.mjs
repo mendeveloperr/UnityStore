@@ -100,7 +100,7 @@ export class Store extends DurableObject{
     }catch{}
    }
    const tokButton={text:"Последняя версия UnityTok "+release.version,url:"https://github.com/mendeveloperr/UnityTok-Source/releases/latest"};
-   const storeButton={text:"Скачать UnityStore"+(store?" "+store.version:""),url:storeRoot+"/latest"};
+   const storeButton={text:"Последняя версия UnityStore 1.1.1",url:storeRoot+"/latest"};
    const item=await db.get(key);
    if(item?.url===release.url && item.file){
     const sent=await fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/sendDocument",{
