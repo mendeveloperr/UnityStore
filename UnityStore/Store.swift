@@ -133,7 +133,7 @@ final class DownloadGauge:NSObject,URLSessionDownloadDelegate,@unchecked Sendabl
   guard let v=data["version"] as? String,v.range(of:"^[0-9]+[.][0-9]+[.][0-9]+$",options:.regularExpression) != nil,
         let path=data["url"] as? String,URL(string:path)?.scheme=="https" else{throw StoreError("Нет стабильной сборки")}
   latest=v;version=v;url=path;digest=data["sha"] as? String ?? "";file=saved
-  if !signingIn && !Session.read().isEmpty{try await account(false)}
+  if !signingIn && !Session.read().isEmpty{try? await account(false)}
  }
  func signIn(){
   guard !signingIn else{return}
@@ -362,6 +362,9 @@ struct Home:View {
      }.roundType(15).foregroundColor(graphite).arrive(4)
     }.padding(.horizontal,16).padding(.vertical,12)
    }.scrollDismissesKeyboard(.interactively)
+    .onChange(of:m.installing){busy in
+     if busy{withAnimation(motion){proxy.scrollTo("transfer",anchor:.center)}}
+    }
     .refreshable{if !m.busy && !m.installing && m.historical==nil{do{try await m.refresh()}catch{m.error=error.localizedDescription}}}
     .onOpenURL{link in
      if link.host=="update",!m.installing,!m.busy{settings=false;latest();proxy.scrollTo("top",anchor:.top)}

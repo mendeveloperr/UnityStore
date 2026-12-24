@@ -242,6 +242,7 @@ struct InstallView:View {
  @State private var error=false
  @State private var server:LocalPackage?
  @State private var transfer:UUID?
+ @State private var lastPacket=Date.distantPast
  @State private var sent:Double?
  @State private var instructions=false
  private var motion:Animation{StoreMotion.navigation(reduced)}
@@ -263,7 +264,7 @@ struct InstallView:View {
    }.roundType(15,.medium).card().disabled(active).id(mode)
     .transition(StoreMotion.enter(reduced))
    if !status.isEmpty || !model.status.isEmpty || model.installing{
-    progressCard.transition(StoreMotion.enter(reduced))
+    progressCard.id("transfer").transition(StoreMotion.enter(reduced))
    }
    if let result {
     VStack(alignment:.leading,spacing:12){
@@ -276,6 +277,16 @@ struct InstallView:View {
    }
   }.animation(motion,value:mode).animation(motion,value:result?.file)
    .animation(motion,value:model.installing)
+   .task(id:transfer){
+    guard let id=transfer else{return}
+    while !Task.isCancelled && transfer==id{
+     do{try await Task.sleep(nanoseconds:5_000_000_000)}catch{return}
+     if transfer==id && Date().timeIntervalSince(lastPacket)>90{
+      fail("iOS не завершила передачу. Повтори попытку или сохрани подписанный IPA.")
+      return
+     }
+    }
+   }
    .sheet(item:$pick){choice in StoreFilePicker{url in
     pick=nil
     if let url{receive(url,choice)}
@@ -467,6 +478,7 @@ struct InstallView:View {
   }
  }
  func sign(){
+  UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
   guard let key,let profile,ready else{return}
   reset()
   model.installing=true;status="Проверка сертификата и профиля"
@@ -491,14 +503,14 @@ struct InstallView:View {
   do{
    let package=try LocalPackage(info.file)
    let id=UUID()
-   transfer=id;server=package;status="Ожидание подтверждения iOS";model.installing=true
+   lastPacket=Date();transfer=id;server=package;status="Ожидание подтверждения iOS";model.installing=true
    let serverKey=package.key
    package.onTransfer={bytes,total in
     DispatchQueue.main.async{
      guard transfer==id else{return}
      let ratio=Double(bytes)/Double(total)
      if let last=sent,ratio<last+0.005 && ratio<1{return}
-     sent=ratio;status="Передача файла в iOS"
+     lastPacket=Date();sent=ratio;status="Передача файла в iOS"
      if bytes==total{
       status="Файл передан. Проверь результат установки на экране «Домой»."
       transfer=nil;model.installing=false
@@ -515,9 +527,6 @@ struct InstallView:View {
      else{fail("iOS не открыла установщик. Сохрани IPA через «Файлы».")}
     }
    }}
-   DispatchQueue.main.asyncAfter(deadline:.now()+90){
-    if transfer==id,sent==nil{fail("iOS не запросила файл. Повтори попытку или сохрани подписанный IPA.")}
-   }
   }catch{fail(error.localizedDescription)}
  }
 }
