@@ -99,8 +99,8 @@ export class Store extends DurableObject{
      }
     }catch{}
    }
-   const tokButton={text:"Последняя версия UnityTok "+release.version,url:"https://github.com/mendeveloperr/UnityTok-Source/releases/latest"};
-   const storeButton={text:"Последняя версия UnityStore 1.1.1",url:storeRoot+"/latest"};
+   const tokButton={text:"Последняя версия UnityTok "+release.version,style:"success",url:"https://github.com/mendeveloperr/UnityTok-Source/releases/latest"};
+   const storeButton={text:"Последняя версия UnityStore 1.1.1",style:"success",url:storeRoot+"/latest"};
    const item=await db.get(key);
    if(item?.url===release.url && item.file){
     const sent=await fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/sendDocument",{
@@ -121,14 +121,14 @@ export class Store extends DurableObject{
     "<b>Канал UnityTok</b> — новости и анонсы обновлений.",
     "<b>Сурсы UnityTok</b> — исходный код мода на GitHub."
    ].join("\n");
-   return say(menu,[[{text:"Получить код",url:"https://t.me/unitytokbot?start=login"},{text:"Получить IPA",url:"https://t.me/unitytokbot?start=ipa"}]]);
+   return say(menu,[[{text:"Получить код",url:"https://t.me/unitytokbot?start=login"},{text:"Получить IPA",style:"success",url:"https://t.me/unitytokbot?start=ipa"}]]);
   }
   if(cmd==="/start"||cmd==="/login"){
    await db.put("author:"+uid,{name:[m.from.first_name,m.from.last_name].filter(Boolean).join(" ").slice(0,80)||"Участник",username:m.from.username||""});
    const code=crypto.randomUUID().replaceAll("-","").slice(0,12);
    await db.put("otp:"+await hash(code),{uid,until:Date.now()+300000});
    await db.setAlarm(Date.now()+301000);
-   return say("<b>UnityStore</b>   ·   Одноразовый код\n\n<code>"+code+"</code>\n\nСкопируй код и введи его в приложении в течение <b>5 минут</b>.\n\nНикому не передавай этот код.",[[{text:"Скопировать код",copy_text:{text:code}}]]);
+   return say("<b>UnityStore</b>   ·   Одноразовый код\n\n<code>"+code+"</code>\n\nСкопируй код и введи его в приложении в течение <b>5 минут</b>.\n\nНикому не передавай этот код.",[[{text:"Скопировать код",style:"success",copy_text:{text:code}}]]);
   }
   if(!admin)return json({});
   const accessGuide=[
