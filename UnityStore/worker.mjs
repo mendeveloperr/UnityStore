@@ -64,8 +64,21 @@ export class Store extends DurableObject{
   const uid=String(m.from.id),admin=uid===owner;
   if(await db.get("ban:"+uid))return json({});
   const text=(m.text||m.caption||"").trim(),[cmd,id]=text.split(/\s+/);
+  const escapeRich=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const sendRich=async (msg,layout,file)=>{
+   const rows=layout.map(row=>"<tg-button-row>"+row.map(button=>{
+    const action=button.url?'type="url" url="'+escapeRich(button.url)+'"':'type="copy_text" text="'+escapeRich(button.copy_text.text)+'"';
+    return "<tg-button "+action+(button.style?' style="'+button.style+'"':"")+">"+escapeRich(button.text)+"</tg-button>";
+   }).join("")+"</tg-button-row>").join("");
+   const body=msg.split("\n\n").map(p=>"<p>"+p.replaceAll("\n","<br>")+"</p>").join("");
+   const rich_message={html:(file?'<tg-document src="tg://document?id=ipa"></tg-document>':"")+body+rows};
+   if(file)rich_message.media=[{id:"ipa",media:{type:"document",media:file}}];
+   return fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/sendRichMessage",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat_id:uid,rich_message})});
+  };
   const say=async (msg,buttons=[])=>{
    const layout=[...buttons,[{text:"Канал UnityTok",url:"https://t.me/unitytok"},{text:"Сурсы UnityTok",url:"https://github.com/mendeveloperr/UnityTok-Source/tree/main/src"}]];
+   const rich=await sendRich(msg,layout);
+   if(rich.ok || ![400,404].includes(rich.status))return json({},rich.ok?200:502);
    const payload={chat_id:uid,text:msg,parse_mode:"HTML",link_preview_options:{is_disabled:true},reply_markup:{inline_keyboard:layout}};
    const resp=await fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/sendMessage",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
    return json({},resp.ok?200:502);
@@ -103,6 +116,9 @@ export class Store extends DurableObject{
    const storeButton={text:"Последняя версия UnityStore 1.1.1",style:"success",url:storeRoot+"/latest"};
    const item=await db.get(key);
    if(item?.url===release.url && item.file){
+    const caption="UnityTok "+release.version+" · Стабильная версия\nСохрани IPA в «Файлы» и подпиши перед установкой.";
+    const rich=await sendRich(caption,[[tokButton],[storeButton]],item.file);
+    if(rich.ok || ![400,404].includes(rich.status))return json({},rich.ok?200:502);
     const sent=await fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/sendDocument",{
      method:"POST",headers:{"Content-Type":"application/json"},
      body:JSON.stringify({chat_id:uid,document:item.file,reply_markup:{inline_keyboard:[[tokButton],[storeButton]]},caption:"UnityTok "+release.version+" · Стабильная версия\nСохрани IPA в «Файлы» и подпиши перед установкой."})
