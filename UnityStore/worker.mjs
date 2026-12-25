@@ -70,7 +70,7 @@ export class Store extends DurableObject{
     const action=button.url?'type="url" url="'+escapeRich(button.url)+'"':'type="copy_text" text="'+escapeRich(button.copy_text.text)+'"';
     return "<tg-button "+action+(button.style?' style="'+button.style+'"':"")+">"+escapeRich(button.text)+"</tg-button>";
    }).join("")+"</tg-button-row>").join("");
-   const body=msg.split("\n\n").map(p=>"<p>"+p.replaceAll("\n","<br>")+"</p>").join("");
+   const body="<p>"+msg.replaceAll("\n","<br>")+"</p>";
    const rich_message={html:(file?'<tg-document src="tg://document?id=ipa"></tg-document>':"")+body+rows};
    if(file)rich_message.media=[{id:"ipa",media:{type:"document",media:file}}];
    return fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/sendRichMessage",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat_id:uid,rich_message})});
@@ -125,11 +125,11 @@ export class Store extends DurableObject{
     }).catch(()=>null);
     if(sent?.ok)return json({});
    }
-   return say("<b>UnityBot</b> · Скачать IPA\n\nВыбери приложение. Для установки IPA потребуется подпись.",[[tokButton],[storeButton]]);
+   return say("<b>UnityBot</b> · <i>Скачать IPA</i>\n\nВыбери приложение. Для установки IPA потребуется подпись.",[[tokButton],[storeButton]]);
   }
   if(cmd==="/start" && !id){
    const menu=[
-    "<b>UnityBot</b> · Главное меню",
+    "<b>UnityBot</b> · <i>Главное меню</i>",
     "",
     "<b>Получить код</b> — пришлю одноразовый код для привязки Telegram. Введи его в UnityStore в разделе «Настройки → Аккаунт».",
     "<b>Получить IPA</b> — выбери стабильную версию UnityTok или UnityStore для скачивания.",
@@ -137,14 +137,14 @@ export class Store extends DurableObject{
     "<b>Канал UnityTok</b> — новости и анонсы обновлений.",
     "<b>Сурсы UnityTok</b> — исходный код мода на GitHub."
    ].join("\n");
-   return say(menu,[[{text:"Получить код",url:"https://t.me/unitytokbot?start=login"},{text:"Получить IPA",style:"success",url:"https://t.me/unitytokbot?start=ipa"}]]);
+   return say(menu,[[{text:"Получить код",url:"https://t.me/unitytokbot?start=login"},{text:"Получить IPA",url:"https://t.me/unitytokbot?start=ipa"}]]);
   }
   if(cmd==="/start"||cmd==="/login"){
    await db.put("author:"+uid,{name:[m.from.first_name,m.from.last_name].filter(Boolean).join(" ").slice(0,80)||"Участник",username:m.from.username||""});
    const code=crypto.randomUUID().replaceAll("-","").slice(0,12);
    await db.put("otp:"+await hash(code),{uid,until:Date.now()+300000});
    await db.setAlarm(Date.now()+301000);
-   return say("<b>UnityStore</b>   ·   Одноразовый код\n\n<code>"+code+"</code>\n\nСкопируй код и введи его в приложении в течение <b>5 минут</b>.\n\nНикому не передавай этот код.",[[{text:"Скопировать код",style:"success",copy_text:{text:code}}]]);
+   return say("<b>UnityStore</b> · <i>Одноразовый код</i>\n<code>"+code+"</code>\n\nСкопируй код и введи его в приложении в течение <b>5 минут</b>.\nНикому не передавай этот код.",[[{text:"Скопировать код",style:"success",copy_text:{text:code}}]]);
   }
   if(!admin)return json({});
   const accessGuide=[
