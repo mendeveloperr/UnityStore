@@ -70,7 +70,22 @@ export class Store extends DurableObject{
     const action=button.url?'type="url" url="'+escapeRich(button.url)+'"':'type="copy_text" text="'+escapeRich(button.copy_text.text)+'"';
     return "<tg-button "+action+(button.style?' style="'+button.style+'"':"")+">"+escapeRich(button.text)+"</tg-button>";
    }).join("")+"</tg-button-row>").join("");
-   const body="<p>"+msg.replaceAll("\n","<br>")+"</p>";
+   const lines=msg.split("\n"), blocks=[];
+   let paragraph=[];
+   const flush=()=>{if(paragraph.some(line=>line.length))blocks.push("<p>"+paragraph.join("<br>")+"</p>");paragraph=[];};
+   for(const [index,line] of lines.entries()){
+    const branded=line.match(/^<b>(UnityBot|UnityStore)<\/b> · <i>([^<]+)<\/i>$/);
+    const section=line.match(/^<b>([^<>]+)<\/b>$/);
+    const isPlainTitle=index===0 && (file || (lines.length===1 && line.length<=90 && !/[<>]/.test(line)));
+    if(branded||section||isPlainTitle){
+     flush();
+     const level=index===0?3:4;
+     const title=branded?branded[1]+" · "+branded[2]:section?section[1]:line;
+     blocks.push("<h"+level+">"+title+"</h"+level+">");
+    }else paragraph.push(line);
+   }
+   flush();
+   const body=blocks.join("");
    const rich_message={html:(file?'<tg-document src="tg://document?id=ipa"></tg-document>':"")+body+rows};
    if(file)rich_message.media=[{id:"ipa",media:{type:"document",media:file}}];
    return fetch("https://api.telegram.org/bot"+this.env.TOKEN+"/sendRichMessage",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat_id:uid,rich_message})});
