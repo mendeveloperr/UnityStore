@@ -72,7 +72,7 @@ export class Store extends DurableObject{
    }).join("")+"</tg-button-row>").join("");
    const lines=msg.split("\n"), blocks=[];
    let paragraph=[];
-   const flush=()=>{if(paragraph.some(line=>line.length))blocks.push("<p>"+paragraph.join("<br>")+"</p>");paragraph=[];};
+   const flush=()=>{if(paragraph.some(line=>line.length))blocks.push("<h4>"+paragraph.join("<br>")+"</h4>");paragraph=[];};
    for(const [index,line] of lines.entries()){
     const branded=line.match(/^<b>(UnityBot|UnityStore)<\/b> · <i>([^<]+)<\/i>$/);
     const section=line.match(/^<b>([^<>]+)<\/b>$/);
