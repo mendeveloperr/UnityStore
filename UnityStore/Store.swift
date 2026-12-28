@@ -617,7 +617,7 @@ struct AccountPage:View{
      resource("Канал UnityTok","paperplane.fill",tg)
      resource("Исходный код UnityTok","chevron.left.forwardslash.chevron.right",URL(string:repo+"/tree/main/src")!)
     }.clipShape(RoundedRectangle(cornerRadius:27,style:.continuous)).arrive(2)
-    Text("UnityStore 1.1.2 beta 1  ·  mentaldev").roundType(13).foregroundColor(muted).frame(maxWidth:.infinity)
+    Text("UnityStore 1.1.2  ·  mentaldev").roundType(13).foregroundColor(muted).frame(maxWidth:.infinity)
    }.padding(.horizontal,16).padding(.vertical,12).frame(maxWidth:560).frame(maxWidth:.infinity)
   }.scrollDismissesKeyboard(.interactively)
    .refreshable{await m.restoreAccount()}
