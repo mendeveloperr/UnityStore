@@ -1,8 +1,9 @@
 set -eu
 dir=$(mktemp -d)
-python3 -u - > "$dir/port" <<'PY' &
+cat > "$dir/server.py" <<'PY'
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import re, time
+import re, time, sys
+from pathlib import Path
 
 data = bytes(range(251))*113
 class Handler(BaseHTTPRequestHandler):
@@ -33,11 +34,18 @@ class Handler(BaseHTTPRequestHandler):
                 stop = start + 2048
         self.wfile.write(data[start:stop])
 server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-print(server.server_port)
+Path(sys.argv[1]).write_text(str(server.server_port))
 server.serve_forever()
 PY
+python3 "$dir/server.py" "$dir/port" &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
+for attempt in {1..100}; do
+ [ -s "$dir/port" ] && break
+ kill -0 "$pid"
+ sleep 0.1
+done
+test -s "$dir/port"
 {
  echo 'import Foundation'
  sed -n '/^typealias DataMap/,/^@MainActor enum Session/{ /^@MainActor enum Session/!p; }' UnityStore/Store.swift
