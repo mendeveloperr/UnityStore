@@ -1,9 +1,9 @@
 set -eu
 dir=$(mktemp -d)
 cat > "$dir/server.py" <<'PY'
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import re, time, sys
-from pathlib import Path
+from http.server import BaseHTTPRequestHandler
+from socketserver import ThreadingTCPServer
+import re, time, sys, subprocess, threading
 
 data = bytes(range(251))*113
 class Handler(BaseHTTPRequestHandler):
@@ -33,19 +33,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/retry":
                 stop = start + 2048
         self.wfile.write(data[start:stop])
-server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-Path(sys.argv[1]).write_text(str(server.server_port))
-server.serve_forever()
+with ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print("Serving local transfer fixtures", flush=True)
+    subprocess.run([sys.argv[1], str(server.server_address[1])], check=True, timeout=90)
+    server.shutdown()
 PY
-python3 "$dir/server.py" "$dir/port" &
-pid=$!
-trap 'kill "$pid" 2>/dev/null || true' EXIT
-for attempt in {1..100}; do
- [ -s "$dir/port" ] && break
- kill -0 "$pid"
- sleep 0.1
-done
-test -s "$dir/port"
 {
  echo 'import Foundation'
  sed -n '/^typealias DataMap/,/^@MainActor enum Session/{ /^@MainActor enum Session/!p; }' UnityStore/Store.swift
@@ -84,4 +77,4 @@ test -s "$dir/port"
 SWIFT
 } > "$dir/check.swift"
 MACOSX_DEPLOYMENT_TARGET=13.0 swiftc -parse-as-library "$dir/check.swift" -o "$dir/check"
-"$dir/check" "$(cat "$dir/port")"
+python3 "$dir/server.py" "$dir/check"
