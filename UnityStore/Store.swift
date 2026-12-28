@@ -64,6 +64,13 @@ final class DownloadGauge:NSObject,URLSessionDownloadDelegate,@unchecked Sendabl
   if let result=continuation{continuation=nil;result.resume(throwing:error ?? StoreError("Загрузка прервана"))}
  }
 }
+enum OneTimeCode {
+ static func parse(_ text:String)->String?{
+  let raw=text.lowercased()
+  guard let range=raw.range(of:"(?<![a-z0-9])[a-f0-9]{12}(?![a-z0-9])",options:.regularExpression) else{return nil}
+  return String(raw[range])
+ }
+}
 @MainActor final class Model:ObservableObject{
  @Published var installing=false
  @Published var selectionID=0
@@ -103,6 +110,9 @@ final class DownloadGauge:NSObject,URLSessionDownloadDelegate,@unchecked Sendabl
  @Published var name=""
  @Published var link=""
  @Published var signingIn=false
+ @Published var accountError=""
+ private var accountGeneration=0
+ private var restoring=false
  @Published var admin=false
  @Published var busy=false
  @Published var file:URL?
@@ -115,10 +125,12 @@ final class DownloadGauge:NSObject,URLSessionDownloadDelegate,@unchecked Sendabl
    r.setValue(Session.read(),forHTTPHeaderField:"Authorization")
    r.httpBody=try JSONSerialization.data(withJSONObject:body)
   }
+  let generation=accountGeneration
   let (d,response)=try await URLSession.shared.data(for:r)
+  if route != "latest",generation != accountGeneration{throw CancellationError()}
   let c=(response as? HTTPURLResponse)?.statusCode
   guard c==200,let obj=try JSONSerialization.jsonObject(with:d) as? DataMap else{
-   if c==401 || c==403{logout()}
+   if (c==401 || c==403) && route != "login" && route != "latest"{logout()}
    throw StoreError(c==403 ? "Доступ ограничен." : c==401 ? "Введи новый код из бота." : "Ошибка запроса. Проверь данные и подключение.")
   }
   return obj
@@ -134,30 +146,52 @@ final class DownloadGauge:NSObject,URLSessionDownloadDelegate,@unchecked Sendabl
   guard let v=data["version"] as? String,v.range(of:"^[0-9]+[.][0-9]+[.][0-9]+$",options:.regularExpression) != nil,
         let path=data["url"] as? String,URL(string:path)?.scheme=="https" else{throw StoreError("Нет стабильной сборки")}
   latest=v;version=v;url=path;digest=data["sha"] as? String ?? "";file=saved
-  if !signingIn && !Session.read().isEmpty{try? await account(false)}
+
+ }
+ func restoreAccount() async{
+  guard !restoring,!signingIn,!Session.read().isEmpty else{return}
+  restoring=true
+  defer{restoring=false}
+  let generation=accountGeneration
+  do{try await account(false,generation:generation)}
+  catch{
+   if !Task.isCancelled && generation==accountGeneration && uid.isEmpty{
+    accountError="Не удалось загрузить профиль. Проверь подключение и повтори."
+   }
+  }
  }
  func signIn(){
   guard !signingIn else{return}
-  let raw=code.lowercased()
-  guard let range=raw.range(of:"(?<![a-z0-9])[a-f0-9]{12}(?![a-z0-9])",options:.regularExpression) else{
-   error="Скопируй 12 символов из сообщения @unitytokbot. Код действует пять минут."
+  guard let value=OneTimeCode.parse(code) else{
+   accountError="Вставь код из 12 символов от @unitytokbot."
    return
   }
-  code=String(raw[range]);signingIn=true;error=""
+  accountGeneration+=1
+  let generation=accountGeneration
+  code=value;signingIn=true;accountError=""
   Task{
-   defer{signingIn=false}
-   do{try await account(true)}
-   catch{self.error=error.localizedDescription}
+   defer{if generation==accountGeneration{signingIn=false}}
+   do{try await account(true,generation:generation)}
+   catch{if generation==accountGeneration{accountError=error.localizedDescription}}
   }
  }
- func account(_ login:Bool)async throws{
-  let d=try await call(login ? "login":"me",["code":code.trimmingCharacters(in:.whitespacesAndNewlines)])
-  if let t=d["token"] as? String{Session.save(t)}
-  if uid != d["uid"] as? String{displayName="";username="";profileDate = .distantPast}
-  code="";uid=d["uid"] as? String ?? "";admin=d["admin"] as? Bool == true
+ private func account(_ login:Bool,generation:Int)async throws{
+  let d=try await call(login ? "login":"me",login ? ["code":code]:[:])
+  guard generation==accountGeneration else{return}
+  guard let id=d["uid"] as? String,!id.isEmpty else{throw StoreError("Профиль не найден.")}
+  if login{
+   guard let token=d["token"] as? String,!token.isEmpty else{throw StoreError("Запроси новый код.")}
+   Session.save(token)
+   code=""
+  }
+  if uid != id{displayName="";username="";profileDate = .distantPast}
+  accountError="";uid=id;admin=d["admin"] as? Bool == true
   Task{await profile(force:login)}
  }
- func logout(){Session.save("");uid="";admin=false;displayName="";username="";profileDate = .distantPast;code=""}
+ func logout(){
+  accountGeneration+=1;signingIn=false;accountError=""
+  Session.save("");uid="";admin=false;displayName="";username="";profileDate = .distantPast;code=""
+ }
  static var folder:URL {FileManager.default.urls(for:.cachesDirectory,in:.userDomainMask)[0].appendingPathComponent("UnityStoreIPA")}
  var saved:URL?{
   guard !version.isEmpty else{return nil}
@@ -324,97 +358,179 @@ struct BadgeIcon:View {
    .frame(width:48,height:48).background(graphite,in:Flower())
  }
 }
+enum StoreTint:Int,CaseIterable {
+ case graphite,mint,iris,peach,sky
+ var color:Color{
+  switch self{
+   case .graphite:return Color(red:0.83,green:0.86,blue:0.93)
+   case .mint:return Color(red:0.63,green:0.9,blue:0.76)
+   case .iris:return Color(red:0.81,green:0.74,blue:1)
+   case .peach:return Color(red:1,green:0.76,blue:0.62)
+   case .sky:return Color(red:0.61,green:0.82,blue:1)
+  }
+ }
+ var name:String{["Графит","Мята","Сирень","Персик","Небо"][rawValue]}
+}
+private struct TintKey:EnvironmentKey{static let defaultValue=StoreTint.graphite.color}
+extension EnvironmentValues{
+ var storeAccent:Color{
+  get{self[TintKey.self]}
+  set{self[TintKey.self]=newValue}
+ }
+}
+enum StoreTab:Int,CaseIterable{
+ case home,settings
+ var title:String{self == .home ? "Главная":"Настройки"}
+ var symbol:String{self == .home ? "house":"gearshape"}
+}
+struct StoreTabBar:View{
+ @Binding var tab:StoreTab
+ @Namespace private var selection
+ @Environment(\.accessibilityReduceMotion) private var reduced
+ @Environment(\.storeAccent) private var accent
+ var body:some View{
+  HStack(spacing:4){
+   ForEach(StoreTab.allCases,id:\.rawValue){item in
+    let selected=tab==item
+    Button{
+     guard !selected else{return}
+     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
+     withAnimation(StoreMotion.navigation(reduced)){tab=item}
+    }label:{
+     HStack(spacing:7){
+      Image(systemName:item.symbol+(selected ? ".fill":"")).roundType(19,.semibold)
+      Text(item.title).roundType(15,.bold).lineLimit(1).minimumScaleFactor(0.75)
+     }.frame(maxWidth:.infinity,minHeight:52)
+      .foregroundColor(selected ? ink:muted)
+      .background{
+       if selected{Capsule().fill(accent).matchedGeometryEffect(id:"page",in:selection)}
+      }.contentShape(Capsule())
+    }.accessibilityAddTraits(selected ? .isSelected:[])
+   }
+  }.padding(6).background(surface,in:Capsule())
+   .overlay(Capsule().stroke(.white.opacity(0.08)))
+   .shadow(color:.black.opacity(0.25),radius:12,y:6)
+   .frame(maxWidth:460).padding(.horizontal,18).padding(.vertical,7)
+   .background(LinearGradient(colors:[canvas.opacity(0),canvas,canvas],startPoint:.top,endPoint:.bottom).ignoresSafeArea(edges:.bottom))
+ }
+}
+
 struct Home:View {
  @StateObject private var m=Model()
  @Environment(\.scenePhase) private var phase
  @Environment(\.accessibilityReduceMotion) private var reduced
- @State private var settings=false
+ @State private var tab=StoreTab.home
+ @AppStorage("store.accent") private var tintID=0
  @State private var notes=false
  @State private var publishOpen=false
+ @State private var keyboard=false
+ private var graphite:Color{(StoreTint(rawValue:tintID) ?? .graphite).color}
  private var motion:Animation{StoreMotion.navigation(reduced)}
  var body:some View{
   ScrollViewReader{proxy in
-   ScrollView{
-    VStack(alignment:.leading,spacing:14){
-     HStack{
-      Text("UnityStore").roundType(28,.heavy)
-      Spacer()
-      Button{settings=true}label:{
-       Image(systemName:"gearshape.fill").roundType(21).frame(width:48,height:48).background(surface,in:Circle())
-      }.accessibilityLabel("Настройки")
-     }.id("top").arrive(0)
-     hero.arrive(1)
-     InstallView(model:m).arrive(2)
-     VStack(alignment:.leading,spacing:4){
-      DisclosureGroup(isExpanded:$notes.animation(motion)){
-       VersionNotes(version:m.version).roundType(15,.medium).foregroundColor(muted).padding(.vertical,12)
-       Link("Журнал изменений",destination:URL(string:repo+"/blob/main/CHANGELOG.md")!)
-      }label:{Label("Что нового",systemImage:"sparkles").roundType(17)}
-       .padding(18).background(panel,in:RoundedRectangle(cornerRadius:18))
-      ReleasePicker(latest:m.latest){entry in
-       m.choose(entry);withAnimation(motion){proxy.scrollTo("top",anchor:.top)}
-      }.padding(18).background(panel,in:RoundedRectangle(cornerRadius:18))
-       .disabled(m.installing || m.latest.isEmpty || m.busy)
-     }.clipShape(RoundedRectangle(cornerRadius:30)).arrive(3)
-     if m.admin{publisher.disabled(m.installing)}
-     HStack(spacing:6){
-      Link(destination:tg){Label("Канал",systemImage:"paperplane.fill").frame(maxWidth:.infinity,minHeight:48).background(surface,in:Capsule())}
-      Link(destination:URL(string:repo+"/tree/main/src")!){Label("Исходники",systemImage:"chevron.left.forwardslash.chevron.right").frame(maxWidth:.infinity,minHeight:48).background(surface,in:Capsule())}
-     }.roundType(15).foregroundColor(graphite).arrive(4)
-    }.padding(.horizontal,16).padding(.vertical,12)
-   }.scrollDismissesKeyboard(.interactively)
-    .onChange(of:m.installing){busy in
-     if busy{withAnimation(motion){proxy.scrollTo("transfer",anchor:.center)}}
-    }
-    .refreshable{if !m.busy && !m.installing && m.historical==nil{do{try await m.refresh()}catch{m.error=error.localizedDescription}}}
-    .onOpenURL{link in
-     if link.host=="update",!m.installing,!m.busy{settings=false;latest();proxy.scrollTo("top",anchor:.top)}
-    }
-  }.background(canvas.ignoresSafeArea()).preferredColorScheme(.dark)
-   .buttonStyle(ElasticButton()).tint(graphite).foregroundColor(.white)
-   .sheet(isPresented:$settings){AccountSheet(m:m).presentationDetents([.medium,.large]).presentationDragIndicator(.visible)}
-   .alert("UnityStore",isPresented:Binding(get:{!settings && !m.error.isEmpty},set:{if !$0{m.error=""}})){Button("ОК"){m.error=""}}message:{Text(m.error)}
-   .task(id:phase == .active){
-    guard phase == .active else{return}
-    while !Task.isCancelled{
-     if !m.busy && !m.installing && !m.signingIn && m.historical==nil{
-      do{try await m.refresh()}catch{if !Task.isCancelled && m.version.isEmpty{m.error=error.localizedDescription}}
-     }
-     do{try await Task.sleep(nanoseconds:120_000_000_000)}catch{return}
+   ZStack{
+    // Keep the transfer task and the selected local files alive between pages.
+    catalog(proxy).opacity(tab == .home ? 1:0)
+     .allowsHitTesting(tab == .home).accessibilityHidden(tab != .home)
+    if tab == .settings{
+     AccountPage(m:m,tintID:$tintID).transition(StoreMotion.page(reduced,leading:false))
     }
    }
+   .safeAreaInset(edge:.bottom,spacing:0){
+    if !keyboard{StoreTabBar(tab:$tab)}
+   }
+   .onReceive(NotificationCenter.default.publisher(for:UIResponder.keyboardWillShowNotification)){_ in keyboard=true}
+   .onReceive(NotificationCenter.default.publisher(for:UIResponder.keyboardWillHideNotification)){_ in keyboard=false}
+   .onOpenURL{link in
+    if link.scheme=="unitystore",link.host=="update",!m.installing,!m.busy{
+     tab = .home;latest();proxy.scrollTo("top",anchor:.top)
+    }
+   }
+  }
+  .background(canvas.ignoresSafeArea()).preferredColorScheme(.dark)
+  .buttonStyle(ElasticButton()).tint(graphite).foregroundColor(.white)
+  .environment(\.storeAccent,graphite)
+  .alert("UnityStore",isPresented:Binding(get:{tab == .home && !m.error.isEmpty},set:{if !$0{m.error=""}})){
+   Button("ОК"){m.error=""}
+  }message:{Text(m.error)}
+  .task(id:phase == .active){
+   guard phase == .active else{return}
+   await m.restoreAccount()
+  }
+  .task(id:phase){
+   while phase == .active && !Task.isCancelled{
+    if !m.busy && !m.installing && m.historical==nil{
+     do{try await m.refresh()}catch{if !Task.isCancelled && m.version.isEmpty{m.error=error.localizedDescription}}
+    }
+    do{try await Task.sleep(nanoseconds:120_000_000_000)}catch{return}
+   }
+  }
+ }
+ private func catalog(_ proxy:ScrollViewProxy)->some View{
+  ScrollView{
+   VStack(alignment:.leading,spacing:18){
+    HStack(spacing:9){
+     Image(systemName:"bag.fill").roundType(17).frame(width:36,height:36).foregroundColor(ink).background(graphite,in:Flower())
+     Text("UnityStore").roundType(25,.heavy)
+     Spacer()
+     Button{latest()}label:{
+      Image(systemName:"arrow.clockwise").roundType(18,.bold).foregroundColor(graphite).frame(width:44,height:44).background(panel,in:Circle())
+     }.disabled(m.busy || m.installing).accessibilityLabel("Обновить каталог")
+    }.id("top").arrive(0)
+    VStack(spacing:5){
+     hero
+     DisclosureGroup(isExpanded:$notes.animation(motion)){
+      VersionNotes(version:m.version).roundType(15,.medium).foregroundColor(muted).padding(.vertical,10)
+      Link("Журнал изменений",destination:URL(string:repo+"/blob/main/CHANGELOG.md")!).frame(minHeight:44)
+     }label:{Label("Что нового",systemImage:"sparkles").roundType(16)}
+      .padding(.horizontal,18).padding(.vertical,15).background(graphite.opacity(0.14),in:RoundedRectangle(cornerRadius:11))
+    }.clipShape(RoundedRectangle(cornerRadius:32,style:.continuous)).arrive(1)
+    InstallView(model:m).arrive(2)
+    ReleasePicker(latest:m.latest){entry in
+     m.choose(entry);withAnimation(motion){proxy.scrollTo("top",anchor:.top)}
+    }.padding(18).background(panel,in:RoundedRectangle(cornerRadius:24))
+     .disabled(m.installing || m.latest.isEmpty || m.busy)
+    if m.admin{publisher.disabled(m.installing)}
+   }.padding(.horizontal,16).padding(.vertical,12).frame(maxWidth:560).frame(maxWidth:.infinity)
+  }.scrollDismissesKeyboard(.interactively)
+   .onChange(of:m.installing){busy in
+    if busy{withAnimation(motion){proxy.scrollTo("transfer",anchor:.center)}}
+   }
+   .refreshable{if !m.busy && !m.installing && m.historical==nil{do{try await m.refresh()}catch{m.error=error.localizedDescription}}}
  }
  func latest(){
   m.run{
    let previous=m.historical
    m.historical=nil
-   do{try await m.refresh();m.selectionID+=1}catch{if previous?.id==m.version{m.historical=previous};throw error}
+   do{try await m.refresh();if previous != nil{m.selectionID+=1}}catch{if previous?.id==m.version{m.historical=previous};throw error}
   }
  }
  var hero:some View{
-  HStack(spacing:6){
-   VStack(alignment:.leading,spacing:10){
-    Text(m.historical==nil ? "СТАБИЛЬНАЯ ВЕРСИЯ":"АРХИВНАЯ ВЕРСИЯ").roundType(11,.heavy).tracking(0.9).lineLimit(1).minimumScaleFactor(0.7)
-    Text("UnityTok").roundType(38,.heavy).lineLimit(1).minimumScaleFactor(0.6)
-    if m.version.isEmpty{
-     Button("Обновить"){latest()}.roundType(15).disabled(m.busy || m.installing)
-    }else{
-     HStack(spacing:8){
-      Text(m.version).roundType(15,.heavy).padding(.horizontal,13).padding(.vertical,6).background(ink,in:Capsule()).foregroundColor(graphite)
-      if m.historical != nil{Button("К новой"){latest()}.roundType(14).disabled(m.installing || m.busy)}
-      else{Text("mentaldev").roundType(14,.medium).lineLimit(1).minimumScaleFactor(0.7)}
-     }
+  HStack(spacing:10){
+   VStack(alignment:.leading,spacing:9){
+    HStack(spacing:6){
+     Circle().fill(ink).frame(width:7,height:7)
+     Text(m.historical==nil ? "Стабильная версия":"Архивная версия").roundType(13).lineLimit(1).minimumScaleFactor(0.75)
     }
+    Text("UnityTok").roundType(37,.heavy).lineLimit(1).minimumScaleFactor(0.7)
+    HStack(spacing:9){
+     if m.version.isEmpty{ProgressView().tint(ink);Text("Загрузка…").roundType(14)}
+     else{
+      Text(m.version).roundType(14,.heavy).monospacedDigit().padding(.horizontal,11).padding(.vertical,5).background(ink,in:Capsule()).foregroundColor(graphite)
+      if m.historical != nil{Button("К новой"){latest()}.roundType(14).disabled(m.installing || m.busy)}
+      else{Text("mentaldev").roundType(14,.semibold)}
+     }
+    }.lineLimit(1).minimumScaleFactor(0.7)
    }.layoutPriority(1)
    Spacer(minLength:0)
    ZStack{
-    Flower().fill(highlight.opacity(0.22)).rotationEffect(.degrees(18)).scaleEffect(1.33)
+    Flower().fill(ink.opacity(0.14)).rotationEffect(.degrees(18)).scaleEffect(1.34)
     Flower().fill(ink)
-    ProductIcon(size:68)
-   }.frame(width:106,height:106).accessibilityHidden(true)
-  }.foregroundColor(ink).padding(.vertical,23).padding(.horizontal,20)
-   .background(alignment:.trailing){Flower().fill(.white.opacity(0.27)).frame(width:270,height:270).offset(x:105,y:-42)}
-   .background(graphite).clipShape(RoundedRectangle(cornerRadius:36,style:.continuous))
+    ProductIcon(size:65)
+   }.frame(width:100,height:100).accessibilityHidden(true)
+  }.foregroundColor(ink).padding(.vertical,20).padding(.horizontal,20)
+   .background(alignment:.trailing){Flower().fill(.white.opacity(0.27)).frame(width:238,height:238).offset(x:62,y:-11)}
+   .background(graphite).clipShape(RoundedRectangle(cornerRadius:12,style:.continuous))
  }
  var publisher:some View{
   DisclosureGroup(isExpanded:$publishOpen.animation(motion)){
@@ -441,58 +557,114 @@ struct Home:View {
  }
 
 }
-struct AccountSheet:View {
+struct AccountPage:View{
  @ObservedObject var m:Model
- @Environment(\.dismiss) var dismiss
- var loginBox:some View{
-  VStack(alignment:.leading,spacing:13){
-   Text("1. Запроси одноразовый код у бота.").roundType(15,.semibold)
-   Link(destination:URL(string:"https://t.me/unitytokbot?start=login")!){
-    HStack{Image(systemName:"paperplane.fill");Text("Открыть @unitytokbot");Spacer();Image(systemName:"arrow.up.right")}.padding(14).foregroundColor(graphite).background(graphite.opacity(0.1),in:Capsule())
-   }
-   Text("2. Вставь код в течение пяти минут.").roundType(15,.semibold)
-   TextField("Код из 12 символов",text:$m.code)
-    .textContentType(.oneTimeCode).keyboardType(.asciiCapable)
-    .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
-    .font(.system(.body,design:.monospaced)).multilineTextAlignment(.center).submitLabel(.done).onSubmit{m.signIn()}
-    .padding(.vertical,16).background(Color.black,in:RoundedRectangle(cornerRadius:15))
-   Button{
-    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
-    m.signIn()
-   }label:{
-    HStack{if m.signingIn{ProgressView().tint(ink)};Text(m.signingIn ? "Проверка кода…":"Привязать аккаунт")}
-     .roundType(17).frame(maxWidth:.infinity,minHeight:50).foregroundColor(ink).background(graphite,in:Capsule())
-   }.disabled(m.signingIn)
-  }
- }
-
-
+ @Binding var tintID:Int
+ @Environment(\.storeAccent) private var accent
+ @Environment(\.accessibilityReduceMotion) private var reduced
+ @FocusState private var entering:Bool
+ @State private var confirmLogout=false
+ private var selected:StoreTint{StoreTint(rawValue:tintID) ?? .graphite}
  var body:some View{
   ScrollView{
-   VStack(alignment:.leading,spacing:16){
-    HStack{
-     BadgeIcon(icon:"person.fill")
-     Text("Аккаунт").roundType(25,.heavy)
-     Spacer()
-     Button{dismiss()}label:{Image(systemName:"xmark").frame(width:44,height:44).background(surface,in:Circle())}.accessibilityLabel("Готово")
-    }
-    Text("Привязка Telegram пригодится для будущих функций UnityStore. Скачивать и устанавливать UnityTok можно без аккаунта.").roundType(15,.medium).foregroundColor(muted)
-    if m.uid.isEmpty {loginBox.card()}
-    else{
-     VStack(alignment:.leading,spacing:8){
-      Label(m.displayName.isEmpty ? "Telegram привязан":m.displayName,systemImage:"checkmark.seal.fill").roundType(19)
-      if !m.username.isEmpty{Text("@"+m.username)}
-      Text("ID "+m.uid).textSelection(.enabled).foregroundColor(muted)
-      Button("Выйти из аккаунта"){m.logout()}.frame(minHeight:44)
-     }.card()
-    }
-    if !m.error.isEmpty{Text(m.error).roundType(14).foregroundColor(graphite)}
-    Text("UnityStore 1.1.1  ·  mentaldev").roundType(13).foregroundColor(muted).frame(maxWidth:.infinity)
-   }.padding(20)
-  }.background(canvas.ignoresSafeArea()).tint(graphite).foregroundColor(.white).buttonStyle(ElasticButton())
-   .preferredColorScheme(.dark).onDisappear{m.code="";m.error=""}
+   VStack(alignment:.leading,spacing:18){
+    Text("Настройки").roundType(31,.heavy).frame(minHeight:44).padding(.leading,4)
+    VStack(alignment:.leading,spacing:15){
+     HStack(spacing:13){
+      ZStack{
+       Flower().fill(accent)
+       Image(systemName:m.uid.isEmpty ? "paperplane.fill":"person.fill.checkmark").roundType(25,.bold).foregroundColor(ink)
+      }.frame(width:62,height:62)
+      VStack(alignment:.leading,spacing:5){
+       Text(m.uid.isEmpty ? "Telegram":m.displayName.isEmpty ? "Telegram привязан":m.displayName)
+        .roundType(22,.heavy).lineLimit(2).minimumScaleFactor(0.75)
+       if m.uid.isEmpty{Text("Профиль не привязан").roundType(14,.medium).foregroundColor(muted)}
+       else{
+        Text(m.username.isEmpty ? "ID "+m.uid:"@"+m.username+" · "+m.uid).roundType(14).foregroundColor(muted).textSelection(.enabled)
+       }
+      }
+     }
+     if m.uid.isEmpty{loginBox}
+     else{
+      Button{confirmLogout=true}label:{
+       Label("Выйти из аккаунта",systemImage:"rectangle.portrait.and.arrow.right")
+        .roundType(15).foregroundColor(accent).frame(maxWidth:.infinity,minHeight:48).background(surface,in:Capsule())
+      }
+     }
+    }.card().arrive(0)
+    VStack(alignment:.leading,spacing:15){
+     HStack{
+      Text("Акцент").roundType(20,.heavy)
+      Spacer()
+      Text(selected.name).roundType(14).foregroundColor(accent)
+     }
+     HStack(spacing:2){
+      ForEach(StoreTint.allCases,id:\.rawValue){choice in
+       Button{
+        withAnimation(reduced ? nil:StoreMotion.snap){tintID=choice.rawValue}
+       }label:{
+        ZStack{
+         if choice==selected{
+          Flower().fill(choice.color).rotationEffect(.degrees(9))
+          Image(systemName:"checkmark").roundType(17,.heavy).foregroundColor(ink)
+         }else{Circle().fill(choice.color).padding(5)}
+        }.frame(width:44,height:44).frame(maxWidth:.infinity)
+       }.accessibilityLabel(choice.name).accessibilityAddTraits(choice==selected ? .isSelected:[])
+      }
+     }
+    }.card().arrive(1)
+    VStack(spacing:4){
+     resource("Канал UnityTok","paperplane.fill",tg)
+     resource("Исходный код UnityTok","chevron.left.forwardslash.chevron.right",URL(string:repo+"/tree/main/src")!)
+    }.clipShape(RoundedRectangle(cornerRadius:27,style:.continuous)).arrive(2)
+    Text("UnityStore 1.1.2 beta 1  ·  mentaldev").roundType(13).foregroundColor(muted).frame(maxWidth:.infinity)
+   }.padding(.horizontal,16).padding(.vertical,12).frame(maxWidth:560).frame(maxWidth:.infinity)
+  }.scrollDismissesKeyboard(.interactively)
+   .refreshable{await m.restoreAccount()}
+   .task{if m.uid.isEmpty{await m.restoreAccount()}else{await m.profile()}}
+   .confirmationDialog("Выйти из UnityStore?",isPresented:$confirmLogout,titleVisibility:.visible){
+    Button("Выйти",role:.destructive){m.logout()}
+    Button("Отмена",role:.cancel){}
+   }
  }
-
+ private func resource(_ title:String,_ symbol:String,_ url:URL)->some View{
+  Link(destination:url){
+   HStack(spacing:12){
+    Image(systemName:symbol).foregroundColor(accent).frame(width:24)
+    Text(title).roundType(16,.semibold).multilineTextAlignment(.leading)
+    Spacer(minLength:0)
+    Image(systemName:"arrow.up.right").roundType(14).foregroundColor(muted)
+   }.padding(.horizontal,18).frame(minHeight:56).background(panel,in:RoundedRectangle(cornerRadius:11))
+  }
+ }
+ private var loginBox:some View{
+  VStack(alignment:.leading,spacing:12){
+   Text("Привязка понадобится для будущих функций UnityStore. Установить UnityTok можно без аккаунта.")
+    .roundType(15,.medium).foregroundColor(muted).fixedSize(horizontal:false,vertical:true)
+   Link(destination:URL(string:"https://t.me/unitytokbot?start=login")!){
+    HStack{Image(systemName:"paperplane.fill");Text("Получить код в Telegram");Spacer(minLength:2);Image(systemName:"arrow.up.right")}
+     .roundType(15).padding(.horizontal,15).frame(minHeight:50).foregroundColor(accent).background(accent.opacity(0.13),in:Capsule())
+   }
+   TextField("Код из 12 символов",text:$m.code)
+    .focused($entering).textContentType(.oneTimeCode).keyboardType(.asciiCapable)
+    .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
+    .font(.system(.body,design:.monospaced)).multilineTextAlignment(.center).submitLabel(.done).onSubmit{submit()}
+    .padding(.vertical,15).background(canvas,in:RoundedRectangle(cornerRadius:18))
+    .overlay(RoundedRectangle(cornerRadius:18).stroke(entering ? accent:highlight,lineWidth:1.5))
+    .disabled(m.signingIn)
+    .onChange(of:m.code){_ in if entering{m.accountError=""}}
+   if !m.accountError.isEmpty{
+    Text(m.accountError).roundType(14).foregroundColor(Color(red:1,green:0.74,blue:0.72)).fixedSize(horizontal:false,vertical:true)
+   }else{
+    Text("Код действует 5 минут.").roundType(13,.medium).foregroundColor(muted).padding(.leading,5)
+   }
+   Button{submit()}label:{
+    HStack{if m.signingIn{ProgressView().tint(ink)};Text(m.signingIn ? "Проверка кода…":"Привязать профиль")}
+     .roundType(17).frame(maxWidth:.infinity,minHeight:52).foregroundColor(ink).background(accent,in:Capsule())
+   }.disabled(m.signingIn || m.code.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+  }
+ }
+ private func submit(){entering=false;m.signIn()}
 }
 @main struct UnityStore:App{var body:some Scene{WindowGroup{Home()}}}
 private struct VersionNotes:View {
@@ -524,7 +696,7 @@ private struct VersionNotes:View {
      found=value.drop(while:{$0=="#" || $0==" "})=="UnityTok "+version
     }else if found && !value.isEmpty{rows.append(value)}
    }
-   if rows.contains("Добавлено"){remote=rows.joined(separator:"\n")}
+   if !rows.isEmpty{remote=rows.joined(separator:"\n")}
   }
  }
 }

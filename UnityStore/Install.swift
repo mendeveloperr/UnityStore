@@ -226,11 +226,31 @@ private struct SharedIPA:Identifiable{
  let file:URL
  var id:URL{file}
 }
+enum StoreMethod:String,CaseIterable{
+ case certificate="Сертификат", file="Файл IPA", side="SideStore", alt="AltStore"
+ var symbol:String{
+  switch self{
+   case .certificate:return "signature"
+   case .file:return "doc.fill"
+   case .side:return "square.stack.3d.up.fill"
+   case .alt:return "diamond.fill"
+  }
+ }
+ var tint:Color{
+  switch self{
+   case .certificate:return StoreTint.mint.color
+   case .file:return StoreTint.sky.color
+   case .side:return StoreTint.iris.color
+   case .alt:return StoreTint.peach.color
+  }
+ }
+}
 struct InstallView:View {
  @ObservedObject var model:Model
  @Environment(\.accessibilityReduceMotion) private var reduced
  @Namespace private var methods
- @State private var mode=0
+ @Environment(\.storeAccent) private var graphite
+ @State private var mode=StoreMethod.certificate
  @State private var pick:Pick?
  @State private var shared:SharedIPA?
  @State private var key:Data?
@@ -251,16 +271,18 @@ struct InstallView:View {
  private var progress:Double?{model.fraction ?? sent}
  var body:some View {
   VStack(alignment:.leading,spacing:12){
-   Text("Установка").roundType(23,.heavy).padding(.leading,6)
-   HStack(spacing:4){
-    method(0,"iphone","На iPhone")
-    method(1,"square.stack.3d.up.fill","Сервисы")
-    method(2,"doc.fill","Файл")
-   }.disabled(active).padding(5).background(panel,in:RoundedRectangle(cornerRadius:32))
-   VStack(alignment:.leading,spacing:15){
-    if mode==0{certificate}
-    else if mode==1{services}
-    else{files}
+   Text("Способ установки").roundType(22,.heavy).padding(.leading,4)
+   VStack(spacing:6){
+    HStack(spacing:6){method(.certificate);method(.file)}
+    HStack(spacing:6){method(.side);method(.alt)}
+   }.clipShape(RoundedRectangle(cornerRadius:30,style:.continuous)).disabled(active)
+   VStack(alignment:.leading,spacing:13){
+    switch mode{
+     case .certificate:certificate
+     case .side:sideStore
+     case .alt:altStore
+     case .file:files
+    }
    }.roundType(15,.medium).card().disabled(active).id(mode)
     .transition(StoreMotion.enter(reduced))
    if !status.isEmpty || !model.status.isEmpty || model.installing{
@@ -299,16 +321,33 @@ struct InstallView:View {
     if !model.installing && imported==nil && transfer==nil{result=nil;status=""}
    }
  }
- func method(_ id:Int,_ symbol:String,_ title:String)->some View {
-  Button{mode=id;if transfer==nil{status="";error=false;sent=nil}}label:{
-   VStack(spacing:6){
-    Image(systemName:symbol).roundType(20).scaleEffect(mode==id && !reduced ? 1.1:1)
-    Text(title).roundType(14).lineLimit(1).minimumScaleFactor(0.7)
-   }.frame(maxWidth:.infinity,minHeight:68).foregroundColor(mode==id ? ink:graphite)
-    .background{
-     if mode==id{RoundedRectangle(cornerRadius:27,style:.continuous).fill(graphite).matchedGeometryEffect(id:"tab",in:methods)}
+ func method(_ item:StoreMethod)->some View {
+  let selected=mode==item
+  return Button{
+   guard !selected else{return}
+   mode=item
+   if transfer==nil{status="";error=false;sent=nil}
+  }label:{
+   VStack(alignment:.leading,spacing:10){
+    HStack{
+     Image(systemName:item.symbol).roundType(21,.bold).frame(width:28,height:26)
+     Spacer(minLength:0)
+     if selected{
+      Image(systemName:"checkmark").roundType(13,.heavy).frame(width:26,height:26)
+       .foregroundColor(graphite).background(ink,in:Circle())
+       .matchedGeometryEffect(id:"chosen",in:methods)
+     }
     }
-  }.accessibilityAddTraits(mode==id ? .isSelected:[])
+    Text(item.rawValue).roundType(17,.heavy).lineLimit(1).minimumScaleFactor(0.7)
+   }.padding(.horizontal,15).padding(.vertical,12).frame(maxWidth:.infinity,alignment:.leading)
+    .foregroundColor(selected ? ink:item.tint)
+    .background(alignment:.trailing){
+     Image(systemName:item.symbol).font(.system(size:76,weight:.bold))
+      .foregroundColor((selected ? ink:item.tint).opacity(0.09)).rotationEffect(.degrees(-15)).offset(x:13,y:16)
+    }
+    .background(selected ? graphite:panel)
+    .clipShape(RoundedRectangle(cornerRadius:selected ? 23:12,style:.continuous))
+  }.accessibilityAddTraits(selected ? .isSelected:[])
  }
  func action(_ title:String,_ symbol:String,secondary:Bool=false,_ run:@escaping ()->Void)->some View {
   Button(action:run){
@@ -329,15 +368,9 @@ struct InstallView:View {
  }
  var certificate:some View{
   Group{
-   HStack{
-    BadgeIcon(icon:"signature")
-    VStack(alignment:.leading,spacing:2){
-     Text("Свой сертификат").roundType(19,.heavy)
-     Text("Локальная подпись").foregroundColor(muted).roundType(14,.medium)
-    }
-   }
+   Text("Подпись на iPhone").roundType(19,.heavy)
    VStack(spacing:3){
-    picker(.source,imported==nil ? "UnityTok "+model.version+" · Сменить IPA":"Файл · "+(imported?.file.lastPathComponent ?? ""),"shippingbox",imported != nil)
+    picker(.source,imported==nil ? (model.version.isEmpty ? "Выбрать IPA":"UnityTok "+model.version+" · Сменить IPA"):"Файл · "+(imported?.file.lastPathComponent ?? ""),"shippingbox",imported != nil)
     picker(.key,key==nil ? "Сертификат .p12 или .pfx":"Заменить сертификат","key.fill",key != nil)
     picker(.profile,profile==nil ? "Профиль .mobileprovision":"Заменить профиль","doc.badge.gearshape",profile != nil)
    }.clipShape(RoundedRectangle(cornerRadius:24))
@@ -347,7 +380,7 @@ struct InstallView:View {
    SecureField("Пароль сертификата",text:$password).textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
     .padding(16).background(canvas,in:RoundedRectangle(cornerRadius:18))
     .overlay(RoundedRectangle(cornerRadius:18).stroke(highlight,lineWidth:1))
-   Text("Если пароля нет, оставь поле пустым. Ключ и пароль обрабатываются на iPhone.").roundType(14,.medium).foregroundColor(muted)
+   Text("Без пароля оставь поле пустым. Ключ остаётся на iPhone.").roundType(14,.medium).foregroundColor(muted)
    action(imported != nil || model.file != nil ? "Подписать IPA":"Скачать и подписать","signature"){sign()}.disabled(!ready)
    if result==nil{
     Button{pick = .ready}label:{Label("Уже есть подписанный IPA",systemImage:"checkmark.seal").frame(maxWidth:.infinity,minHeight:44)}.foregroundColor(graphite)
@@ -367,16 +400,19 @@ struct InstallView:View {
    if transfer != nil{Button("Завершить передачу"){stop();status="Передача остановлена"}.frame(minHeight:44)}
   }.foregroundColor(error ? Color(red:1,green:0.76,blue:0.69):graphite).card(surface)
  }
- var services:some View{
+ var sideStore:some View{
   Group{
    Text("SideStore").roundType(21,.heavy)
    Text("Для настроенного SideStore включи LocalDevVPN. Первичная настройка требует компьютера.").foregroundColor(muted)
    action("Открыть в SideStore","arrow.up.forward"){handoff("sidestore")}.disabled(model.url.isEmpty)
    Link("Настроить SideStore",destination:URL(string:"https://docs.sidestore.io/docs/installation/install")!).frame(minHeight:44)
-   Divider()
+  }
+ }
+ var altStore:some View{
+  Group{
    Text("AltStore Classic").roundType(21,.heavy)
    Text("Оставь AltServer на компьютере включённым. UnityStore не запрашивает пароль Apple ID.").foregroundColor(muted)
-   action("Открыть в AltStore","apple.logo",secondary:true){handoff("altstore-classic")}.disabled(model.url.isEmpty)
+   action("Открыть в AltStore","diamond.fill"){handoff("altstore-classic")}.disabled(model.url.isEmpty)
    DisclosureGroup(isExpanded:$instructions.animation(motion)){
     VStack(alignment:.leading,spacing:12){
      Text("Установи AltServer по инструкции для своей системы, подключи iPhone по USB и подтверди доверие к компьютеру.")
@@ -385,7 +421,6 @@ struct InstallView:View {
      Text("Открой UnityTok через кнопку выше или выбери сохранённый IPA через «+» в My Apps.")
     }.padding(.top,10)
    }label:{Label("Как настроить AltStore",systemImage:"book.closed.fill")}
-   Text("Обе кнопки передают ссылку на UnityTok "+model.version+" из магазина. Для своего файла используй меню «Поделиться».").foregroundColor(muted).roundType(14,.medium)
   }
  }
  var files:some View{
@@ -467,7 +502,7 @@ struct InstallView:View {
      imported=info
      if signed{
       result=info;status="В архиве есть профиль. Подтверди установку ниже."
-     }else{mode=0;status="Выбран "+url.lastPathComponent}
+     }else{mode = .certificate;status="Выбран "+url.lastPathComponent}
     }
    }catch{try? FileManager.default.removeItem(at:url);fail(error.localizedDescription)}
   }
@@ -552,6 +587,7 @@ private struct StoreFilePicker:UIViewControllerRepresentable {
 }
 
 struct StoreWave:View {
+ @Environment(\.storeAccent) private var graphite
  let value:Double?
  @Environment(\.accessibilityReduceMotion) var reduced
  var body:some View {

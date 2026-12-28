@@ -24,6 +24,7 @@ jobs:
       - run: |
           set -e
           node Tests/store.mjs
+          bash Tests/navigation.sh
           bash Tests/sign.sh
           xcrun swiftc -frontend -parse UnityStore/*.swift
           app=Payload/UnityStore.app
@@ -98,14 +99,43 @@ jobs:
           sips -z 180 180 graphite.png --out "$app/AppIcon60@3x.png"
           python3 - <<'PY'
           import plistlib
-          p=dict(CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="13",CFBundleShortVersionString="1.1.1",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
+          p=dict(CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="14",CFBundleShortVersionString="1.1.2",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
           plistlib.dump(p,open("Payload/UnityStore.app/Info.plist","wb"))
           PY
           codesign --deep --force -s - "$app"
           codesign --verify --deep --strict --verbose=2 "$app"
           zip -qr UnityStore.ipa Payload
+          # Only the local beta tester holds the decryption key.
+          cat > recipient.crt <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIID8jCCAlqgAwIBAgIUFMI7035dJk2EnkVu6uvjrqXsv4YwDQYJKoZIhvcNAQEL
+          BQAwGTEXMBUGA1UEAwwOVW5pdHlTdG9yZUJldGEwHhcNMjYxMjI4MTIzNTI4WhcN
+          MjcwMTExMTIzNTI4WjAZMRcwFQYDVQQDDA5Vbml0eVN0b3JlQmV0YTCCAaIwDQYJ
+          KoZIhvcNAQEBBQADggGPADCCAYoCggGBANI8/m4hoHde0T+Lf/6Ydy5apQNxVI8Z
+          StfWIrDqneKJzXdMApYb+uGzMQ1O9LhDLgz5pgnu4a0sYdeuL8ur6J5LHBjpf3So
+          7JkcswQ6Rob8mR6SX6Cbaf5ARMY6kp6FmWzbb/pYO5UVbAWMEFcPDtRN1VGwENG7
+          uNPrwaw4lGGdheRWfKxCd2pxBQyBfNFGOVjOBL0iy+tVCts5/YOb9vtnPLVPG0F2
+          fJRiM4B2AvZscjrOH9iQ90UitTtFqdopnXRC37EH2L4WxtUu7JD3SqG6quzDVDmb
+          zhKgGeSKr4khzYdaJ+QT/evu5uTdCguo5O09OU4FW+V28v3U8LumECOGn+zZC9HO
+          jyLqbGv1d3L/s84bVeQttEmqTlMOhNE0pSaFpVu60y9E4usXoVRojfr2uvKeT+VS
+          tbP/55ZS2mcbL4uXwXArdpGz0K9kouZnLjSqMa28Ar7Ngan4Pe2uTRkQmHtjWlKS
+          I2wg1KFYmV9N3+OQQJupqnHhww7zv35zZwIDAQABozIwMDAdBgNVHQ4EFgQUF4nI
+          akA/a3QR8hP1gV8gO/ckdHowDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsF
+          AAOCAYEAzTUkOQZJzKlJnf1xusZGgo2Y1Prs3zSgqHQv8czvXwXp5KKIgKBilZiJ
+          kfM5JwGU8Ym02svGLUXqYeYHjLfgx9Fi8tQwK0Wf0LvUnrsUXgJyacXM990rzdY5
+          d6k28UtvILFHtXFUmjP7Wy0YRBSQjA11Chc7fr+MerjD94c5YAYW3EcFsh7pRS7t
+          Fae78o9K1VP8nnyQpPaLRJ+/F71QXbndViRi4jRiPmwS2q+vcPckMV5dBFPxOJ+5
+          8YnKBKSTFRI7/+g0p9vdMTL76NXN7aMtUa/6wxxT27e+1mtmDIfhjDAW3zUN4BFC
+          /T5ZDkcNF1+/C8ncqtoTHbf7jR8f8kP4HwuSdhRV4V5UfxRYBbM3/WpuQMimevXi
+          JCTQ7ObYyuTih//tKuVCLU1awzBJdrABt64wwJl8rIiJAkG7BPFy2qimDNOFoXmT
+          EeYiU3uAZbgr24wz5FuYwjtl5m52jXbGErvvorqILir5AqGytRJQg7cMeTriruXt
+          36TBfrOW
+          -----END CERTIFICATE-----
+          CERT
+          openssl smime -encrypt -binary -aes256 -outform DER -in UnityStore.ipa -out UnityStore.p7m recipient.crt
+          shasum -a 256 UnityStore.ipa
       - uses: actions/upload-artifact@v4
         with:
           name: UnityStore
-          path: UnityStore.ipa
+          path: UnityStore.p7m
           retention-days: 1
