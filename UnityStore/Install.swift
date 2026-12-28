@@ -148,7 +148,7 @@ struct PackageInfo {
  static func validBundle(_ value:String)->Bool {
   (3...160).contains(value.count) && value.range(of:"^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*$",options:.regularExpression) != nil
  }
- static func inspect(_ url:URL,requireSigned:Bool=false)throws->PackageInfo {
+ static func inspect(_ url:URL,requireSigned:Bool=false,expectedProfile:Data?=nil)throws->PackageInfo {
   let archive=try Archive(url:url,accessMode:.read)
   var total:UInt64=0
   var paths=Set<String>()
@@ -172,10 +172,12 @@ struct PackageInfo {
         let version=info["CFBundleVersion"] as? String,
         version.range(of:"^[0-9]{1,12}(\\.[0-9]{1,12}){0,2}$",options:.regularExpression) != nil,
         let executable=info["CFBundleExecutable"] as? String,archive[root+executable] != nil else{throw StoreError("Выбери IPA UnityTok с модулем и данными приложения.")}
-  let embedded=archive[root+"embedded.mobileprovision"] != nil && archive[root+"_CodeSignature/CodeResources"] != nil
-  if requireSigned {
+  let embedded=(archive[root+"embedded.mobileprovision"]?.uncompressedSize ?? 0)>0 && (archive[root+"_CodeSignature/CodeResources"]?.uncompressedSize ?? 0)>0
+  if requireSigned || expectedProfile != nil {
    guard embedded else{throw StoreError("В файле нет профиля или подписи. Выбери «Подписать» и добавь свой сертификат.")}
-   let profile=try Credentials.decodeProfile(read("embedded.mobileprovision"))
+   let bytes=try read("embedded.mobileprovision")
+   if let expectedProfile,bytes != expectedProfile{throw StoreError("Профиль в готовом IPA отличается от выбранного. Повтори подпись.")}
+   let profile=try Credentials.decodeProfile(bytes)
    guard let ent=profile["Entitlements"] as? DataMap,let app=ent["application-identifier"] as? String,let dot=app.firstIndex(of:".") else{throw StoreError("В профиле не найден App ID.")}
    let allowed=String(app[app.index(after:dot)...])
    guard allowed==bid || (allowed.hasSuffix("*") && bid.hasPrefix(String(allowed.dropLast()))) else{throw StoreError("App ID в профиле не подходит для этого IPA.")}
@@ -203,13 +205,17 @@ enum LocalSigner{
   let app=payload.appendingPathComponent("TikTok.app")
   stage("Подпись на iPhone")
   guard Zsign.sign(appPath:app.path,provisionPath:prov.path,p12Path:key.path,p12Password:credentials.temporary,
-                   entitlementsPath:ent.path,customIdentifier:credentials.bundle,completion:{_ in}) else{
+                   entitlementsPath:ent.path,customIdentifier:credentials.bundle,removeProvision:false,completion:{_ in}) else{
    throw StoreError("Ключ и профиль подходят. Не удалось подписать содержимое IPA. Проверь свободное место и исходный файл.")
+  }
+  guard (try? Data(contentsOf:app.appendingPathComponent("embedded.mobileprovision")))==credentials.profile,
+        fm.fileExists(atPath:app.appendingPathComponent("_CodeSignature/CodeResources").path) else{
+   throw StoreError("Не удалось встроить выбранный профиль при подписи. Готовый IPA не создан.")
   }
   let signed=dir.appendingPathComponent("signed.ipa")
   stage("Упаковка IPA")
   try fm.zipItem(at:payload,to:signed,shouldKeepParent:true,compressionMethod:.deflate)
-  let info=try PackageInfo.inspect(signed,requireSigned:true)
+  let info=try PackageInfo.inspect(signed,requireSigned:true,expectedProfile:credentials.profile)
   guard info.bundle==credentials.bundle else{throw StoreError("Не удалось применить App ID выбранного профиля.")}
   let path=fm.temporaryDirectory.appendingPathComponent("UnityTok-signed.ipa")
   if fm.fileExists(atPath:path.path){_ = try fm.replaceItemAt(path,withItemAt:signed)}

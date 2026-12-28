@@ -27,41 +27,120 @@ struct StoreError: LocalizedError {
   SecItemAdd(q as CFDictionary,nil)
  }
 }
-final class DownloadGauge:NSObject,URLSessionDownloadDelegate,@unchecked Sendable{
- let notify:(Int64,Int64)->Void
- private var continuation:CheckedContinuation<URL,Error>?
- init(_ notify:@escaping (Int64,Int64)->Void){self.notify=notify}
- func fetch(_ url:URL)async throws->URL{
-  try await withCheckedThrowingContinuation{result in
-   continuation=result
-   let configuration=URLSessionConfiguration.ephemeral
-   configuration.timeoutIntervalForRequest=60
-   configuration.timeoutIntervalForResource=3600
-   let session=URLSession(configuration:configuration,delegate:self,delegateQueue:nil)
-   let task=session.downloadTask(with:url)
-   task.resume()
-   session.finishTasksAndInvalidate()
+// URLSession serializes delegate callbacks. Keep one file open and write each
+// response at its validated offset, without a second copy of the IPA.
+final class DownloadGauge:NSObject,URLSessionDataDelegate,@unchecked Sendable{
+ private struct Part{
+  let start:Int64
+  var end:Int64 // exclusive, -1 for a full response of unknown length
+  var written:Int64=0
+  var accepted=false
+  var retry=false
+ }
+ private let notify:(Int64,Int64)->Void
+ private let path=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+ private var output:FileHandle?
+ private var result:CheckedContinuation<URL,Error>?
+ private var parts=[Int:Part]()
+ private var asset:URL?
+ private var validator:String?
+ private var next:Int64=0,total:Int64=0,received:Int64=0,last:Int64=0
+ private let block:Int64
+ init(block:Int64=24*1024*1024,_ notify:@escaping (Int64,Int64)->Void){
+  self.block=block;self.notify=notify
+ }
+ func fetch(_ url:URL,parallel:Bool)async throws->URL{
+  guard FileManager.default.createFile(atPath:path.path,contents:nil) else{throw StoreError("Нет места для IPA.")}
+  do{output=try FileHandle(forWritingTo:path)}catch{try? FileManager.default.removeItem(at:path);throw error}
+  return try await withCheckedThrowingContinuation{continuation in
+   result=continuation
+   let config=URLSessionConfiguration.ephemeral
+   config.timeoutIntervalForRequest=60
+   config.timeoutIntervalForResource=3600
+   config.urlCache=nil
+   let session=URLSession(configuration:config,delegate:self,delegateQueue:nil)
+   start(session,url,Part(start:0,end:parallel ? min(block,4194304):-1))
   }
  }
- func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didWriteData bytesWritten:Int64,totalBytesWritten:Int64,totalBytesExpectedToWrite:Int64){
-  notify(totalBytesWritten,totalBytesExpectedToWrite)
+ private func start(_ session:URLSession,_ url:URL,_ part:Part){
+  var request=URLRequest(url:url)
+  request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+  if part.end>0{
+   request.setValue("bytes=\(part.start)-\(part.end-1)",forHTTPHeaderField:"Range")
+   if let validator{request.setValue(validator,forHTTPHeaderField:"If-Range")}
+  }
+  let task=session.dataTask(with:request)
+  parts[task.taskIdentifier]=part
+  task.priority=URLSessionTask.highPriority
+  task.resume()
  }
- func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didFinishDownloadingTo location:URL){
-  guard let result=continuation else{return}
-  continuation=nil
+ private func fail(_ session:URLSession,_ error:Error){
+  guard let continuation=result else{return}
+  result=nil;session.invalidateAndCancel()
+  try? output?.close();try? FileManager.default.removeItem(at:path)
+  continuation.resume(throwing:error)
+ }
+ func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive response:URLResponse,completionHandler:@escaping (URLSession.ResponseDisposition)->Void){
+  let id=dataTask.taskIdentifier
+  guard result != nil,var part=parts[id],let http=response as? HTTPURLResponse else{completionHandler(.cancel);return}
+  let size=http.expectedContentLength
+  let tag=http.value(forHTTPHeaderField:"ETag")
+  if http.statusCode==200 && part.start==0{
+   // A server or proxy ignoring Range has already sent the whole file.
+   part.end=size;total=size
+  }else if http.statusCode==206,part.end>0,
+           let header=http.value(forHTTPHeaderField:"Content-Range"),
+           let length=Int64(header.split(separator:"/").last ?? ""),length>1024,length<=3000000000,
+           (total==0 || total==length),validator==nil || validator==tag,
+           part.start<length,
+           header=="bytes \(part.start)-\(min(length,part.end)-1)/\(length)",
+           (size<0 || size==min(length,part.end)-part.start){
+   part.end=min(length,part.end);total=length
+   if part.start==0{
+    asset=http.url;next=part.end
+    if let tag,tag.hasPrefix("\""){validator=tag}
+   }
+  }else{
+   completionHandler(.cancel)
+   fail(session,StoreError("Сервер не подтвердил размер IPA или диапазон загрузки (HTTP \(http.statusCode))."))
+   return
+  }
+  part.accepted=true;parts[id]=part
+  completionHandler(.allow)
+ }
+ func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive data:Data){
+  let id=dataTask.taskIdentifier
+  guard result != nil,var part=parts[id],part.accepted,let output else{return}
+  let offset=part.start+part.written
+  let end=offset+Int64(data.count)
+  guard end<=3000000000,part.end<0 || end<=part.end else{fail(session,StoreError("Неверная длина IPA."));return}
   do{
-   let code=(downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
-   guard code==200 else{throw StoreError("Сервер загрузки вернул HTTP "+String(code))}
-   let length=try location.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
-   let expected=downloadTask.countOfBytesExpectedToReceive
-   guard length>1024,expected<=0 || Int64(length)==expected else{throw StoreError("Файл неполный. Получено "+String(length)+" байт.")}
-   let tmp=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-   try FileManager.default.moveItem(at:location,to:tmp)
-   result.resume(returning:tmp)
-  }catch{result.resume(throwing:error)}
+   try output.seek(toOffset:UInt64(offset))
+   try output.write(contentsOf:data)
+  }catch{fail(session,error);return}
+  part.written+=Int64(data.count);parts[id]=part;received+=Int64(data.count)
+  if received-last>=524288{last=received;notify(received,total)}
  }
  func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError error:Error?){
-  if let result=continuation{continuation=nil;result.resume(throwing:error ?? StoreError("Загрузка прервана"))}
+  guard let continuation=result,let part=parts.removeValue(forKey:task.taskIdentifier) else{return}
+  if error != nil || !part.accepted || (part.end>=0 && part.start+part.written != part.end){
+   if let asset,!part.retry,part.start>0,part.start+part.written<part.end{
+    start(session,asset,Part(start:part.start+part.written,end:part.end,retry:true))
+   }else{fail(session,error ?? StoreError("Загрузка прервана."))}
+   return
+  }
+  if let asset{
+   while next<total && parts.count<3{
+    let end=min(next+block,total)
+    start(session,asset,Part(start:next,end:end));next=end
+   }
+  }
+  guard parts.isEmpty else{return}
+  guard received>1024,total<0 || received==total else{fail(session,StoreError("Файл неполный."));return}
+  do{try output?.close()}catch{fail(session,error);return}
+  result=nil;session.finishTasksAndInvalidate()
+  notify(received,received)
+  continuation.resume(returning:path)
  }
 }
 enum OneTimeCode {
@@ -231,20 +310,21 @@ enum OneTimeCode {
   let expected=digest,release=version
   transfer=id;setStage("Загрузка UnityTok")
   defer{transfer=nil;setStage("")}
-  func attempt()async throws->URL{
+  func attempt(parallel:Bool)async throws->URL{
   let gauge=DownloadGauge{[weak self] done,total in
    Task{@MainActor in
     guard let self,self.transfer==id else{return}
     self.report(done,total)
    }
   }
-  return try await gauge.fetch(u)
+  return try await gauge.fetch(u,parallel:parallel)
   }
   let tmp:URL
-  do{tmp=try await attempt()}catch{
+  do{tmp=try await attempt(parallel:expected.hasPrefix("sha256:"))}catch{
+   try Task.checkCancellation()
    setStage("Повторная загрузка")
    try await Task.sleep(nanoseconds:1_000_000_000)
-   tmp=try await attempt()
+   tmp=try await attempt(parallel:false)
   }
   defer{try? FileManager.default.removeItem(at:tmp)}
   transfer=nil
@@ -415,11 +495,33 @@ struct StoreTabBar:View{
  }
 }
 
+enum StoreUpdate {
+ static let installed=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.1.3"
+ static func newer(_ entry:DataMap,than current:String)->StableIPA?{
+  guard let item=StableIPA.published(entry,product:"UnityStore",repository:"https://github.com/mendeveloperr/UnityStore"),
+        item.id.compare(current,options:.numeric) == .orderedDescending else{return nil}
+  return item
+ }
+ static func latest()async throws->StableIPA?{
+  let endpoint=URL(string:"https://api.github.com/repos/mendeveloperr/UnityStore/releases/latest")!
+  var request=URLRequest(url:endpoint,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:10)
+  request.setValue("UnityStore/"+installed,forHTTPHeaderField:"User-Agent")
+  let (bytes,response)=try await URLSession.shared.data(for:request)
+  guard (response as? HTTPURLResponse)?.statusCode==200,
+        let entry=try JSONSerialization.jsonObject(with:bytes) as? DataMap else{throw StoreError("Обновление недоступно")}
+  return newer(entry,than:installed)
+ }
+}
+
 struct Home:View {
  @StateObject private var m=Model()
  @Environment(\.scenePhase) private var phase
  @Environment(\.accessibilityReduceMotion) private var reduced
  @State private var tab=StoreTab.home
+ @State private var update:StableIPA?
+ @State private var lastCheck=Date.distantPast
+ @State private var dismissed=""
+ @Environment(\.openURL) private var openURL
  @AppStorage("store.accent") private var tintID=0
  @State private var notes=false
  @State private var publishOpen=false
@@ -453,6 +555,20 @@ struct Home:View {
   .alert("UnityStore",isPresented:Binding(get:{tab == .home && !m.error.isEmpty},set:{if !$0{m.error=""}})){
    Button("ОК"){m.error=""}
   }message:{Text(m.error)}
+  .alert("Новая версия UnityStore",isPresented:Binding(
+   get:{update != nil && update?.id != dismissed && phase == .active && !m.installing && !m.busy && m.error.isEmpty && !keyboard},
+   set:{if !$0,let update{dismissed=update.id}}),presenting:update){item in
+    Button("Скачать IPA"){if let link=URL(string:item.url){openURL(link)}}
+    Button("Позже",role:.cancel){}
+  }message:{item in Text("Доступна UnityStore "+item.id+". Сейчас установлена "+StoreUpdate.installed+". Скачай IPA и установи его привычным способом.")}
+  .task(id:phase == .active){
+   guard phase == .active,Date().timeIntervalSince(lastCheck)>900 else{return}
+   do{
+    let release=try await StoreUpdate.latest()
+    try Task.checkCancellation()
+    lastCheck=Date();update=release
+   }catch{/* An offline update check must not block local installation. */}
+  }
   .task(id:phase == .active){
    guard phase == .active else{return}
    await m.restoreAccount()
@@ -617,7 +733,7 @@ struct AccountPage:View{
      resource("Канал UnityTok","paperplane.fill",tg)
      resource("Исходный код UnityTok","chevron.left.forwardslash.chevron.right",URL(string:repo+"/tree/main/src")!)
     }.clipShape(RoundedRectangle(cornerRadius:27,style:.continuous)).arrive(2)
-    Text("UnityStore 1.1.2  ·  mentaldev").roundType(13).foregroundColor(muted).frame(maxWidth:.infinity)
+    Text("UnityStore "+StoreUpdate.installed+"  ·  mentaldev").roundType(13).foregroundColor(muted).frame(maxWidth:.infinity)
    }.padding(.horizontal,16).padding(.vertical,12).frame(maxWidth:560).frame(maxWidth:.infinity)
   }.scrollDismissesKeyboard(.interactively)
    .refreshable{await m.restoreAccount()}
@@ -705,14 +821,14 @@ struct StableIPA:Identifiable{
  let id:String
  let url:String
  let digest:String
- static func published(_ entry:DataMap)->StableIPA?{
+ static func published(_ entry:DataMap,product:String="UnityTok",repository:String=repo)->StableIPA?{
   guard entry["draft"] as? Bool == false,entry["prerelease"] as? Bool == false,
         let tag=entry["tag_name"] as? String,
         tag.range(of:"^v?[0-9]+\\.[0-9]+\\.[0-9]+$",options:.regularExpression) != nil else{return nil}
   let version=tag.hasPrefix("v") ? String(tag.dropFirst()):tag
-  let file="UnityTok-"+version+"-release.ipa"
+  let file=product+"-"+version+"-release.ipa"
   guard let assets=entry["assets"] as? [DataMap],let asset=assets.first(where:{$0["name"] as? String==file}),
-        let url=asset["browser_download_url"] as? String,url==repo+"/releases/download/"+tag+"/"+file else{return nil}
+        let url=asset["browser_download_url"] as? String,url==repository+"/releases/download/"+tag+"/"+file else{return nil}
   return StableIPA(id:version,url:url,digest:asset["digest"] as? String ?? "")
  }
 }
@@ -750,7 +866,7 @@ struct ReleasePicker:View{
     let url=URL(string:"https://api.github.com/repos/mendeveloperr/UnityTok-Source/releases?per_page=100&page="+String(page))!
     let (data,response)=try await URLSession.shared.data(from:url)
     guard (response as? HTTPURLResponse)?.statusCode==200,let rows=try JSONSerialization.jsonObject(with:data) as? [DataMap] else{throw StoreError("GitHub недоступен")}
-    for release in rows.compactMap(StableIPA.published) where release.id.compare(latest,options:.numeric) == .orderedAscending{
+    for release in rows.compactMap({StableIPA.published($0)}) where release.id.compare(latest,options:.numeric) == .orderedAscending{
      if !result.contains(where:{$0.id==release.id}){result.append(release)}
     }
     if rows.count<100{break}

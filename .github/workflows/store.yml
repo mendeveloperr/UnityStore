@@ -32,6 +32,8 @@ jobs:
           curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.zip -o gen.zip && unzip -q gen.zip && export PATH="$PWD/xcodegen/bin:$PATH"
           git clone -q https://github.com/khcrysalis/Zsign-Package Zsign
           git -C Zsign checkout c4ba9da4283031c07efa03bce42c4b8602d22e73
+          python3 Tests/prepare_zsign.py Zsign
+          bash Tests/transfer.sh
           cat > project.yml <<'EOF'
           name: UnityStore
           packages:
@@ -99,7 +101,7 @@ jobs:
           sips -z 180 180 graphite.png --out "$app/AppIcon60@3x.png"
           python3 - <<'PY'
           import plistlib
-          p=dict(CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="15",CFBundleShortVersionString="1.1.2",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
+          p=dict(CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="16",CFBundleShortVersionString="1.1.3",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
           plistlib.dump(p,open("Payload/UnityStore.app/Info.plist","wb"))
           PY
           codesign --deep --force -s - "$app"
