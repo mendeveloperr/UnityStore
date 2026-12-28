@@ -71,37 +71,18 @@ jobs:
           cp -R StoreBuild/Build/Products/Release-iphoneos/UnityStore.app/. "$app/"
           cp Zsign/LICENSE "$app/Zsign-LICENSE.txt"
           cp StoreBuild/SourcePackages/checkouts/ZIPFoundation/LICENSE* "$app/"
-          # Apply the graphite palette to the original UnityStore artwork.
-          cat > palette.swift <<'SWIFT'
-          import AppKit
-          let source = NSImage(contentsOfFile:"UnityStore/icon.png")!
-          var rect = NSRect(origin:.zero,size:source.size)
-          let original = source.cgImage(forProposedRect:&rect,context:nil,hints:nil)!
-          let pixels = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:1024,pixelsHigh:1024,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bitmapFormat:.alphaNonpremultiplied,bytesPerRow:4096,bitsPerPixel:32)!
-          let input = NSBitmapImageRep(cgImage:original)
-          for y in 0..<1024 {
-            for x in 0..<1024 {
-              let c = input.colorAt(x:x,y:y)!.usingColorSpace(.deviceRGB)!
-              let gray = 0.30*c.redComponent + 0.59*c.greenComponent + 0.11*c.blueComponent
-              let i = y*4096 + x*4
-              let value = Int(gray*251)
-              let data = pixels.bitmapData!
-              data[i]=UInt8(value)
-              data[i+1]=UInt8(value+1)
-              data[i+2]=UInt8(value+4)
-              data[i+3]=255
-            }
-          }
-          try pixels.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"graphite.png"))
-          SWIFT
-          swift palette.swift
-          cp graphite.png "$app/logo.png"
+          cp UnityStore/icon.png "$app/logo.png"
           cp UnityStore/mentaldev.png UnityStore/unitytok.png "$app/"
-          sips -z 120 120 graphite.png --out "$app/AppIcon60@2x.png"
-          sips -z 180 180 graphite.png --out "$app/AppIcon60@3x.png"
+          # Use the supplied artwork unchanged for each iPhone scale.
+          for points in 20 29 40 60; do
+            for scale in 2 3; do
+              pixels=$((points * scale))
+              sips -z "$pixels" "$pixels" UnityStore/icon.png --out "$app/AppIcon${points}@${scale}x.png"
+            done
+          done
           python3 - <<'PY'
           import plistlib
-          p=dict(CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="16",CFBundleShortVersionString="1.1.3",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
+          p=dict(CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="17",CFBundleShortVersionString="1.1.3",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60","AppIcon40","AppIcon29","AppIcon20"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60","AppIcon40","AppIcon29","AppIcon20"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
           plistlib.dump(p,open("Payload/UnityStore.app/Info.plist","wb"))
           PY
           codesign --deep --force -s - "$app"
