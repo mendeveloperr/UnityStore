@@ -109,8 +109,10 @@ struct Credentials {
         var ent=plist["Entitlements"] as? DataMap,let app=ent["application-identifier"] as? String,
         let dot=app.firstIndex(of:".") else{throw StoreError("В профиле нет сертификатов или App ID.")}
   let prefix=String(app[...dot]),match=String(app[app.index(after:dot)...])
-  let bid=match=="*" ? "com.zhiliaoapp.musically" : (match.hasSuffix(".*") ? String(match.dropLast())+"unitytok":match)
-  guard PackageInfo.validBundle(bid) else{throw StoreError("Неподдерживаемый App ID в профиле.")}
+  let bid=PackageInfo.unityTokID
+  guard PackageInfo.permits(match,bundle:bid) else{
+   throw StoreError("Профиль не разрешает "+bid+". Выбери совместимый профиль. UnityStore не будет менять Bundle ID и создавать копию приложения.")
+  }
   ent["application-identifier"]=prefix+bid
   if let groups=ent["keychain-access-groups"] as? [String],groups.contains(prefix+"*"){
    ent["keychain-access-groups"]=groups.map{$0==prefix+"*" ? prefix+bid : $0}
@@ -141,10 +143,22 @@ struct Credentials {
 }
 
 struct PackageInfo {
+ static let unityTokID="com.zhiliaoapp.musically"
+ static let root="Payload/TikTok.app/"
+ static let executable="TikTok"
  let file:URL
  let bundle:String
  let version:String
  let signed:Bool
+ let shortVersion:String
+ static func permits(_ pattern:String,bundle:String)->Bool{
+  pattern==bundle || pattern=="*" || (pattern.hasSuffix(".*") && bundle.hasPrefix(String(pattern.dropLast())))
+ }
+ func checkIdentity(against original:PackageInfo)throws{
+  guard bundle==original.bundle,version==original.version,shortVersion==original.shortVersion else{
+   throw StoreError("После подписи изменился Bundle ID или версия UnityTok. Установка остановлена.")
+  }
+ }
  static func validBundle(_ value:String)->Bool {
   (3...160).contains(value.count) && value.range(of:"^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*$",options:.regularExpression) != nil
  }
@@ -158,7 +172,6 @@ struct PackageInfo {
          paths.insert(entry.path.lowercased()).inserted else{throw StoreError("Неподдерживаемая структура IPA.")}
    total+=entry.uncompressedSize
   }
-  let root="Payload/TikTok.app/"
   func read(_ name:String)throws->Data {
    guard let entry=archive[root+name],entry.uncompressedSize<=5000000 else{throw StoreError("В IPA нет "+name)}
    var data=Data()
@@ -171,7 +184,10 @@ struct PackageInfo {
         let bid=info["CFBundleIdentifier"] as? String,validBundle(bid),
         let version=info["CFBundleVersion"] as? String,
         version.range(of:"^[0-9]{1,12}(\\.[0-9]{1,12}){0,2}$",options:.regularExpression) != nil,
-        let executable=info["CFBundleExecutable"] as? String,archive[root+executable] != nil else{throw StoreError("Выбери IPA UnityTok с модулем и данными приложения.")}
+        let short=info["CFBundleShortVersionString"] as? String,!short.isEmpty,
+        info["CFBundleExecutable"] as? String == executable,
+        archive[root+executable]?.type == .file else{throw StoreError("Выбери исходный IPA UnityTok с модулем и путём "+root+executable+".")}
+  guard bid==unityTokID else{throw StoreError("У файла другой Bundle ID ("+bid+"). Чтобы не создать второе приложение, выбери оригинальный IPA UnityTok с ID "+unityTokID+".")}
   let embedded=(archive[root+"embedded.mobileprovision"]?.uncompressedSize ?? 0)>0 && (archive[root+"_CodeSignature/CodeResources"]?.uncompressedSize ?? 0)>0
   if requireSigned || expectedProfile != nil {
    guard embedded else{throw StoreError("В файле нет профиля или подписи. Выбери «Подписать» и добавь свой сертификат.")}
@@ -180,16 +196,17 @@ struct PackageInfo {
    let profile=try Credentials.decodeProfile(bytes)
    guard let ent=profile["Entitlements"] as? DataMap,let app=ent["application-identifier"] as? String,let dot=app.firstIndex(of:".") else{throw StoreError("В профиле не найден App ID.")}
    let allowed=String(app[app.index(after:dot)...])
-   guard allowed==bid || (allowed.hasSuffix("*") && bid.hasPrefix(String(allowed.dropLast()))) else{throw StoreError("App ID в профиле не подходит для этого IPA.")}
+   guard permits(allowed,bundle:bid) else{throw StoreError("App ID в профиле не подходит для этого IPA.")}
   }
-  return PackageInfo(file:url,bundle:bid,version:version,signed:embedded)
+  return PackageInfo(file:url,bundle:bid,version:version,signed:embedded,shortVersion:short)
  }
 }
 
 enum LocalSigner{
  static func sign(_ ipa:URL,_ credentials:Credentials,_ stage:@escaping (String)->Void)throws->PackageInfo{
   let fm=FileManager.default
-  _ = try PackageInfo.inspect(ipa)
+  let original=try PackageInfo.inspect(ipa)
+  guard credentials.bundle==original.bundle else{throw StoreError("Профиль не соответствует Bundle ID исходного IPA.")}
   let dir=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try fm.createDirectory(at:dir,withIntermediateDirectories:true)
   defer{try? fm.removeItem(at:dir)}
@@ -202,10 +219,10 @@ enum LocalSigner{
   stage("Распаковка IPA")
   try fm.unzipItem(at:ipa,to:extracted)
   let payload=extracted.appendingPathComponent("Payload")
-  let app=payload.appendingPathComponent("TikTok.app")
+  let app=extracted.appendingPathComponent(PackageInfo.root,isDirectory:true)
   stage("Подпись на iPhone")
   guard Zsign.sign(appPath:app.path,provisionPath:prov.path,p12Path:key.path,p12Password:credentials.temporary,
-                   entitlementsPath:ent.path,customIdentifier:credentials.bundle,removeProvision:false,completion:{_ in}) else{
+                   entitlementsPath:ent.path,removeProvision:false,completion:{_ in}) else{
    throw StoreError("Ключ и профиль подходят. Не удалось подписать содержимое IPA. Проверь свободное место и исходный файл.")
   }
   guard (try? Data(contentsOf:app.appendingPathComponent("embedded.mobileprovision")))==credentials.profile,
@@ -216,11 +233,11 @@ enum LocalSigner{
   stage("Упаковка IPA")
   try fm.zipItem(at:payload,to:signed,shouldKeepParent:true,compressionMethod:.deflate)
   let info=try PackageInfo.inspect(signed,requireSigned:true,expectedProfile:credentials.profile)
-  guard info.bundle==credentials.bundle else{throw StoreError("Не удалось применить App ID выбранного профиля.")}
+  try info.checkIdentity(against:original)
   let path=fm.temporaryDirectory.appendingPathComponent("UnityTok-signed.ipa")
   if fm.fileExists(atPath:path.path){_ = try fm.replaceItemAt(path,withItemAt:signed)}
   else{try fm.moveItem(at:signed,to:path)}
-  return PackageInfo(file:path,bundle:info.bundle,version:info.version,signed:true)
+  return PackageInfo(file:path,bundle:info.bundle,version:info.version,signed:true,shortVersion:info.shortVersion)
  }
 }
 
@@ -297,7 +314,8 @@ struct InstallView:View {
    if let result {
     VStack(alignment:.leading,spacing:12){
      Label("IPA для установки",systemImage:"shippingbox.fill").roundType(19)
-     Text(result.bundle+" · "+result.version).roundType(14,.medium).foregroundColor(muted)
+     Text(result.bundle+" · Сборка "+result.version).roundType(14,.medium).foregroundColor(muted)
+     Text(PackageInfo.root+PackageInfo.executable).roundType(13,.medium).foregroundColor(muted)
      Text("iOS проверит подпись. До конца передачи оставь UnityStore открытым. Для манифеста сервер получит App ID, номер сборки, порт и случайный путь. Сам IPA останется на iPhone.").roundType(14,.medium).foregroundColor(muted)
      action("Установить на iPhone","arrow.down.to.line"){install(result)}
      action("Сохранить IPA","square.and.arrow.up",secondary:true){shared=SharedIPA(file:result.file)}

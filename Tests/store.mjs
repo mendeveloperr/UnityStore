@@ -4,6 +4,10 @@ const js=read("UnityStore/worker.mjs","utf8").replace(/import .*?;/,"class Durab
 const {default: worker}=await import("data:text/javascript;base64,"+Buffer.from(js).toString("base64"));
 const env={LIMIT:{limit:async()=>({success:true})},DB:{getByName:()=>({fetch:()=>new Response("unexpected")})}};
 const query="https://example.org/install.plist?p=12345&k=3069af71-958d-4284-a231-369d89418d9c&b=com.example.app";
+const unity=await worker.fetch(new Request(query.replace("com.example.app","com.zhiliaoapp.musically")+"&v=482034"),env);
+const manifest=await unity.text();
+assert.ok(manifest.includes("<key>bundle-identifier</key><string>com.zhiliaoapp.musically</string>"));
+assert.ok(manifest.includes("<key>bundle-version</key><string>482034</string>"));
 for(const version of ["482034","1.2.3","1"]){
  const r=await worker.fetch(new Request(query+"&v="+version),env);
  assert.equal(r.status,200);
@@ -17,6 +21,8 @@ for(const p of ["reviews","review","vote","deleteReview","pin","privacy"]){
  assert.equal((await worker.fetch(new Request("https://example.org/"+p,{method:"POST"}),env)).status,404);
 }
 const app=["Store","Install"].map(n=>read("UnityStore/"+n+".swift","utf8")).join("\n");
+assert.doesNotMatch(app,/customIdentifier:|customVersion:/);
+assert.ok(app.includes("package.start(bundle:info.bundle,version:info.version)"));
 assert.doesNotMatch(app,/ReviewPanel|loadReviews|HistoricalInstall|\.product\b|отзыв/i);
 for(const key of ["sidestore","altstore-classic","mobileprovision","pfx","USPrepare","CFBundleVersion","StoreWave","start=login","start=ipa"]) assert.ok(app.includes(key),key);
 console.log("Manifest, backwards compatibility, removed endpoints & client checks OK");

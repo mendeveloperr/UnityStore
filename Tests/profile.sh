@@ -15,7 +15,23 @@ precondition(pair.bundle=="com.zhiliaoapp.musically")
 let xml=try PropertyListSerialization.propertyList(from:pair.entitlements,format:nil) as! DataMap
 precondition(xml["application-identifier"] as? String=="TEAM.com.zhiliaoapp.musically")
 precondition(xml["keychain-access-groups"] as? [String]==["TEAM.com.zhiliaoapp.musically"])
-for file in ["expired.cms","store.cms","other.cms"] {
+for file in ["exact.cms","prefix.cms"] {
+ let compatible=try Credentials.prepare(p12,read(file),"test")
+ precondition(compatible.bundle==pair.bundle)
+ let rights=try PropertyListSerialization.propertyList(from:compatible.entitlements,format:nil) as! DataMap
+ precondition(rights["application-identifier"] as? String=="TEAM.com.zhiliaoapp.musically")
+}
+precondition(PackageInfo.root+PackageInfo.executable=="Payload/TikTok.app/TikTok")
+func fixture(_ id:String,_ build:String,_ version:String)->PackageInfo{
+ PackageInfo(file:URL(fileURLWithPath:"fixture.ipa"),bundle:id,version:build,signed:true,shortVersion:version)
+}
+let original=fixture(pair.bundle,"482034","48.2.0")
+try original.checkIdentity(against:original)
+for changed in [fixture("other.app","482034","48.2.0"),fixture(pair.bundle,"1","48.2.0"),fixture(pair.bundle,"482034","1.0")]{
+ do{try changed.checkIdentity(against:original);fatalError("Accepted modified identity")}catch is StoreError{}
+}
+print("Original UnityTok identity and path checks passed")
+for file in ["expired.cms","store.cms","other.cms","foreign.cms","foreignPrefix.cms"] {
  do{_ = try Credentials.prepare(p12,read(file),"test");fatalError("Accepted invalid pair")}
  catch let e as StoreError{print(e.reason)}
 }
@@ -33,14 +49,16 @@ openssl pkcs12 -export -in a.pem -inkey a.key -out test.p12 -passout pass:test
 python3 - <<'PY'
 import plistlib,datetime
 from pathlib import Path
-for name in ["profile","expired","store","other"]:
+patterns={"exact":"com.zhiliaoapp.musically","prefix":"com.zhiliaoapp.*","foreign":"com.example.other","foreignPrefix":"com.example.*"}
+for name in ["profile","expired","store","other",*patterns]:
  certs=[Path("b.der").read_bytes()]
  if name!="other":certs.append(Path("a.der").read_bytes())
  p=dict(Entitlements={"application-identifier":"TEAM.*","keychain-access-groups":["TEAM.*"]},DeveloperCertificates=certs,ExpirationDate=datetime.datetime(2001 if name=="expired" else 2099,1,1))
+ p["Entitlements"]["application-identifier"]="TEAM."+patterns.get(name,"*")
  if name!="store":p["ProvisionedDevices"]=["test"]
  Path(name+".plist").write_bytes(plistlib.dumps(p))
 PY
-for entry in profile expired store other; do
+for entry in profile expired store other exact prefix foreign foreignPrefix; do
  openssl cms -sign -nodetach -binary -in "$entry.plist" -signer a.pem -inkey a.key -outform DER -out "$entry.cms"
 done
 ./check
