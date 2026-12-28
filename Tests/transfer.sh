@@ -5,11 +5,15 @@ from http.server import BaseHTTPRequestHandler
 from socketserver import ThreadingTCPServer
 import re, time, sys, subprocess, threading
 
-data = bytes(range(251))*113
+data = bytes(range(251))*7501
+block = 262144
+disconnected = False
+resumed = False
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
     def do_GET(self):
+        global disconnected, resumed
         r = self.headers.get("Range")
         if self.path == "/full" or not r:
             self.send_response(200)
@@ -28,15 +32,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("ETag", '"changed"' if start and self.path == "/change" else '"stable"')
         self.send_header("Content-Length", str(stop-start))
         self.end_headers()
-        if start == 4096:
+        if self.path == "/retry" and block <= start < 2*block:
+            if not disconnected:
+                # Drop the connection once. URLSession can buffer some or all of a short response.
+                disconnected = True
+                self.wfile.write(data[start:start+block//2])
+                self.wfile.flush()
+                time.sleep(.15)
+                return
+            resumed = True
+            print("Retry offset", start, flush=True)
+        if start == block:
             time.sleep(.05)
-            if self.path == "/retry":
-                stop = start + 2048
         self.wfile.write(data[start:stop])
 with ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print("Serving local transfer fixtures", flush=True)
     subprocess.run([sys.argv[1], str(server.server_address[1])], check=True, timeout=90)
+    assert disconnected and resumed
     server.shutdown()
 PY
 {
@@ -59,12 +72,12 @@ PY
    precondition(StoreUpdate.newer(wrong,than:"1.1.3")==nil)
   }
   print("Stable update filtering OK")
-  let expected=Data((0..<(251*113)).map{UInt8($0%251)})
+  let expected=Data((0..<(251*7501)).map{UInt8($0%251)})
   for route in ["parts","retry","full","single","offset","change"]{
    let url=URL(string:"http://127.0.0.1:"+CommandLine.arguments[1]+"/"+route)!
    let invalid=route=="offset" || route=="change"
    do{
-    let gauge=DownloadGauge(block:4096){_,_ in}
+    let gauge=DownloadGauge(block:262144){_,_ in}
     let path=try await gauge.fetch(url,parallel:route != "single")
     defer{try? FileManager.default.removeItem(at:path)}
     let content=try Data(contentsOf:path)
