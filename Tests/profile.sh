@@ -43,7 +43,8 @@ for file in ["expired.cms","store.cms","other.cms"] {
 print("Profile selection, dates, distribution and wildcard tests passed")
 SWIFT
 } > "$dir/main.swift"
-base=$(brew --prefix openssl@3)
+base=/usr
+if [ "$(uname)" = Darwin ]; then base=$(brew --prefix openssl@3); fi
 export PATH="$base/bin:$PATH"
 cc -I"$base/include" -c UnityStore/UnitySigner.c -o "$dir/us.o"
 swiftc -import-objc-header UnityStore/UnitySigner.h "$dir/main.swift" "$dir/us.o" -L"$base/lib" -lcrypto -o "$dir/check"
