@@ -24,7 +24,7 @@ const app=["Store","Install"].map(n=>read("UnityStore/"+n+".swift","utf8")).join
 assert.doesNotMatch(app,/customVersion:|customIdentifier:|bid=match/);
 assert.ok(app.includes("checkIdentity(against:original)"));
 assert.ok(app.includes("guard bid==unityTokID"));
-assert.ok(app.includes("Скачать IPA для LCSign"));
+assert.doesNotMatch(app,/Скачать IPA для LCSign|profileMismatch/);
 assert.ok(app.includes("package.start(bundle:info.bundle,version:info.version)"));
 assert.doesNotMatch(app,/ReviewPanel|loadReviews|HistoricalInstall|\.product\b|отзыв/i);
 for(const key of ["mobileprovision","pfx","USPrepare","CFBundleVersion","StoreWave","start=login"]) assert.ok(app.includes(key),key);

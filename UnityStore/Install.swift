@@ -146,7 +146,7 @@ struct Credentials {
  struct Mismatch:LocalizedError {
   let allowed:String
   var errorDescription:String? {
-   "Профиль разрешает "+allowed+". Для обновления нужен "+PackageInfo.unityTokID+" или подходящий универсальный профиль с прежним префиксом App ID. Выбери другой профиль или скачай IPA для LCSign."
+   "Профиль разрешает "+allowed+". Для обновления нужен "+PackageInfo.unityTokID+" с прежним префиксом App ID. Выбери другой профиль."
   }
  }
  static func prepare(_ file:Data,_ profile:Data,_ password:String)throws->Credentials {
@@ -304,7 +304,6 @@ struct InstallView:View {
  @State private var key:Data?
  @State private var profile:Data?
  @State private var password=""
- @State private var profileMismatch=false
  @State private var configured=false
  @State private var restored=false
  @State private var status=""
@@ -394,13 +393,6 @@ struct InstallView:View {
    }
    if model.installing || transfer != nil || progress != nil{StoreWave(value:progress)}
    if !model.amount.isEmpty{Text(model.amount).roundType(14).foregroundColor(muted)}
-   if profileMismatch,!model.version.isEmpty,
-      let link=URL(string:repo+"/releases/download/v"+model.version+"/UnityTok-"+model.version+"-release.ipa"){
-    Link(destination:link){
-     Label("Скачать IPA для LCSign",systemImage:"arrow.down.doc").roundType(15,.bold)
-      .frame(maxWidth:.infinity,minHeight:48).foregroundColor(ink).background(graphite,in:Capsule())
-    }
-   }
    if transfer != nil{Button("Завершить передачу"){stop();status="Передача остановлена"}.frame(minHeight:44)}
   }.foregroundColor(error ? Color(red:1,green:0.76,blue:0.69):graphite).card(surface)
  }
@@ -412,7 +404,7 @@ struct InstallView:View {
   operation=nil;stop();error=true;status=message
  }
  private func receive(_ url:URL,_ choice:Pick){
-  stop();profileMismatch=false;model.installing=true;status="Проверка файла";error=false
+  stop();model.installing=true;status="Проверка файла";error=false
   Task{
    defer{model.installing=false;try? FileManager.default.removeItem(at:url)}
    do{
@@ -435,7 +427,7 @@ struct InstallView:View {
  func sign(){
   UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
   guard let key,let profile,ready,!active else{return}
-  stop();profileMismatch=false;error=false
+  stop();error=false
   let id=UUID(),version=model.version,secret=password
   operation=id;model.installing=true;status="Проверка сертификата и профиля"
   Task{
@@ -460,7 +452,7 @@ struct InstallView:View {
     operation=nil;model.setStage("")
     install(info)
    }catch let mismatch as Credentials.Mismatch{
-    configured=false;profileMismatch=true;fail(mismatch.localizedDescription)
+    configured=false;fail(mismatch.localizedDescription)
    }catch{fail(error.localizedDescription)}
   }
  }
