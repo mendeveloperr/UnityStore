@@ -128,7 +128,7 @@ export class Store extends DurableObject{
     }catch{}
    }
    const tokButton={text:"Последняя версия UnityTok "+release.version,style:"success",url:"https://github.com/mendeveloperr/UnityTok-Source/releases/latest"};
-   const storeButton={text:"Последняя версия UnityStore 1.1.2",style:"success",url:storeRoot+"/latest"};
+   const storeButton={text:"Последняя версия UnityStore 1.1.4",style:"success",url:storeRoot+"/latest"};
    const item=await db.get(key);
    if(item?.url===release.url && item.file){
     const caption="UnityTok "+release.version+" · Стабильная версия\nСохрани IPA в «Файлы» и подпиши перед установкой.";
