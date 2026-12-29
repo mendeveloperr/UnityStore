@@ -30,8 +30,22 @@ try original.checkIdentity(against:original)
 for changed in [fixture("other.app","482034","48.2.0"),fixture(pair.bundle,"1","48.2.0"),fixture(pair.bundle,"482034","1.0")]{
  do{try changed.checkIdentity(against:original);fatalError("Accepted modified identity")}catch is StoreError{}
 }
-print("Original UnityTok identity and path checks passed")
-for file in ["expired.cms","store.cms","other.cms","foreign.cms","foreignPrefix.cms"] {
+let fixed=try Credentials.prepare(p12,read("foreign.cms"),"test")
+precondition(fixed.bundle=="com.example.other")
+let fixedXML=try PropertyListSerialization.propertyList(from:fixed.entitlements,format:nil) as! DataMap
+precondition(fixedXML["application-identifier"] as? String=="TEAM.com.example.other")
+precondition(fixedXML["keychain-access-groups"] as? [String]==["TEAM.com.example.other"])
+let old="com.example.lcsign"
+let scoped=try Credentials.prepare(p12,read("foreignPrefix.cms"),"test",previous:old,previousPrefix:"TEAM")
+precondition(scoped.bundle==old)
+let wide=try Credentials.prepare(p12,profile,"test",previous:old)
+precondition(wide.bundle==old)
+try fixture(old,"482034","48.2.0").checkIdentity(against:original,target:scoped.bundle)
+for (file,bid,team) in [("foreign.cms",old,"TEAM"),("profile.cms",old,"OTHER"),("profile.cms","a/b","TEAM"),("foreignPrefix.cms","com.examples.id","TEAM")]{
+ do{_ = try Credentials.prepare(p12,read(file),"test",previous:bid,previousPrefix:team);fatalError("Accepted conflicting upgrade")}catch is StoreError{}
+}
+print("LCSign upgrade, explicit and wildcard IDs, prefix, build and path checks passed")
+for file in ["expired.cms","store.cms","other.cms","foreignPrefix.cms"] {
  do{_ = try Credentials.prepare(p12,read(file),"test");fatalError("Accepted invalid pair")}
  catch let e as StoreError{print(e.reason)}
 }

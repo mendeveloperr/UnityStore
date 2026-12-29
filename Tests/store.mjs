@@ -21,7 +21,11 @@ for(const p of ["reviews","review","vote","deleteReview","pin","privacy"]){
  assert.equal((await worker.fetch(new Request("https://example.org/"+p,{method:"POST"}),env)).status,404);
 }
 const app=["Store","Install"].map(n=>read("UnityStore/"+n+".swift","utf8")).join("\n");
-assert.doesNotMatch(app,/customIdentifier:|customVersion:/);
+assert.doesNotMatch(app,/customVersion:/);
+assert.ok(app.includes("checkIdentity(against:original,target:credentials.bundle)"));
+assert.ok(app.includes("customIdentifier:original.bundle==credentials.bundle"));
+const previous=await worker.fetch(new Request(query.replace("com.example.app","com.example.lcsign")+"&v=482034"),env);
+assert.ok((await previous.text()).includes("<key>bundle-identifier</key><string>com.example.lcsign</string>"));
 assert.ok(app.includes("package.start(bundle:info.bundle,version:info.version)"));
 assert.doesNotMatch(app,/ReviewPanel|loadReviews|HistoricalInstall|\.product\b|отзыв/i);
 for(const key of ["sidestore","altstore-classic","mobileprovision","pfx","USPrepare","CFBundleVersion","StoreWave","start=login","start=ipa"]) assert.ok(app.includes(key),key);
