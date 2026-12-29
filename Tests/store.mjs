@@ -28,10 +28,10 @@ const previous=await worker.fetch(new Request(query.replace("com.example.app","c
 assert.ok((await previous.text()).includes("<key>bundle-identifier</key><string>com.example.lcsign</string>"));
 assert.ok(app.includes("package.start(bundle:info.bundle,version:info.version)"));
 assert.doesNotMatch(app,/ReviewPanel|loadReviews|HistoricalInstall|\.product\b|отзыв/i);
-for(const key of ["sidestore","altstore-classic","mobileprovision","pfx","USPrepare","CFBundleVersion","StoreWave","start=login","start=ipa"]) assert.ok(app.includes(key),key);
+for(const key of ["mobileprovision","pfx","USPrepare","CFBundleVersion","StoreWave","start=login"]) assert.ok(app.includes(key),key);
 console.log("Manifest, backwards compatibility, removed endpoints & client checks OK");
 
 assert.doesNotMatch(app,/AccountSheet|\.sheet\(isPresented:\$settings|\.onDisappear\{m.code=/);
-for(const expected of ["StoreTabBar","AccountPage","safeAreaInset(edge:.bottom","allowsHitTesting","accessibilityHidden","accountError","accountGeneration","OneTimeCode.parse","store.accent","StoreMethod"])assert.ok(app.includes(expected),expected);
+for(const expected of ["StoreTabBar","AccountPage","safeAreaInset(edge:.bottom","allowsHitTesting","accessibilityHidden","accountError","accountGeneration","OneTimeCode.parse","store.accent","Установить UnityTok"])assert.ok(app.includes(expected),expected);
 assert.equal((app.match(/InstallView\(model:m\)/g)||[]).length,1);
 console.log("Persistent navigation, account state and install methods OK");

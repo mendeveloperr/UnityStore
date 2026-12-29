@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "version": "1.2.0",
+  "base": {
+    "size": 5162,
+    "sha256": "6dfb5c4cd999ce1499b8fe6f5314123cc9e4f1e79da24be1fed049338de66bd6",
+    "url": "https://example.invalid/base.ipa"
+  },
+  "patch": {
+    "size": 1048,
+    "sha256": "cb1ed49b4603ba705cbce2aa7451ebee93956dfeccbc826d7cde1d928153886b",
+    "url": "https://example.invalid/patch.zip"
+  }
+}

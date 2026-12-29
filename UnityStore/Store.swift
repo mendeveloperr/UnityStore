@@ -152,12 +152,7 @@ enum OneTimeCode {
 }
 @MainActor final class Model:ObservableObject{
  @Published var installing=false
- @Published var selectionID=0
- @Published var historical:StableIPA?
- @Published var latest=""
  @Published var version=""
- @Published var url=""
- @Published var digest=""
  @Published var uid=""
  @Published var displayName=""
  @Published var username=""
@@ -174,7 +169,6 @@ enum OneTimeCode {
  @Published var status=""
  @Published var fraction:Double?
  @Published var amount=""
- private var transfer:UUID?
  func setStage(_ label:String){
   status=label;fraction=nil;amount=""
  }
@@ -194,7 +188,6 @@ enum OneTimeCode {
  private var restoring=false
  @Published var admin=false
  @Published var busy=false
- @Published var file:URL?
  func call(_ route:String,_ body:DataMap=[:])async throws->DataMap{
   var r=URLRequest(url:URL(string:host+"/"+route)!)
   r.timeoutInterval=15
@@ -219,12 +212,12 @@ enum OneTimeCode {
   Task{defer{busy=false};do{try await work()}catch{self.error=error.localizedDescription}}
  }
  func refresh()async throws{
-  guard !installing,status.isEmpty,historical==nil else{return}
+  guard !installing,status.isEmpty else{return}
   let data=try await call("latest")
-  guard !installing,historical==nil else{return}
+  guard !installing else{return}
   guard let v=data["version"] as? String,v.range(of:"^[0-9]+[.][0-9]+[.][0-9]+$",options:.regularExpression) != nil,
         let path=data["url"] as? String,URL(string:path)?.scheme=="https" else{throw StoreError("Нет стабильной сборки")}
-  latest=v;version=v;url=path;digest=data["sha"] as? String ?? "";file=saved
+  version=v
 
  }
  func restoreAccount() async{
@@ -271,77 +264,6 @@ enum OneTimeCode {
   accountGeneration+=1;signingIn=false;accountError=""
   Session.save("");uid="";admin=false;displayName="";username="";profileDate = .distantPast;code=""
  }
- static var folder:URL {FileManager.default.urls(for:.cachesDirectory,in:.userDomainMask)[0].appendingPathComponent("UnityStoreIPA")}
- var saved:URL?{
-  guard !version.isEmpty else{return nil}
-  let path=Self.folder.appendingPathComponent("UnityTok-"+version+"-release.ipa")
-  return FileManager.default.fileExists(atPath:path.path) ? path:nil
- }
- func choose(_ entry:StableIPA){
-  guard !installing else{return}
-  selectionID+=1;historical=entry;version=entry.id;url=entry.url;digest=entry.digest;file=saved
- }
- private func verify(_ tmp:URL,_ expected:String)async throws{
-  try await Task.detached {
-   _ = try PackageInfo.inspect(tmp)
-   let f=try FileHandle(forReadingFrom:tmp);defer{try? f.close()}
-   guard try f.read(upToCount:4)==Data([80,75,3,4]) else{throw StoreError("Загружен неверный формат")}
-   try f.seek(toOffset:0)
-   var h=SHA256()
-   while let part=try f.read(upToCount:1048576), !part.isEmpty{h.update(data:part)}
-   let hex=h.finalize().map{String(format:"%02x",$0)}.joined()
-   if !expected.isEmpty && expected != "sha256:"+hex{throw StoreError("Контрольная сумма не совпала")}
-  }.value
- }
- func obtain()async throws->URL{
-  if let disk=saved {
-   setStage("Проверка сохранённого IPA")
-   defer{setStage("")}
-   do{try await verify(disk,digest);return disk}
-   catch{file=nil;try? FileManager.default.removeItem(at:disk)}
-  }
-  try await download()
-  guard let file else{throw StoreError("Нет IPA")}
-  return file
- }
- func download()async throws{
-  guard let u=URL(string:url),u.scheme=="https" else{throw StoreError("Нет стабильной сборки")}
-  let id=UUID()
-  let expected=digest,release=version
-  transfer=id;setStage("Загрузка UnityTok")
-  defer{transfer=nil;setStage("")}
-  func attempt(parallel:Bool)async throws->URL{
-  let gauge=DownloadGauge{[weak self] done,total in
-   Task{@MainActor in
-    guard let self,self.transfer==id else{return}
-    self.report(done,total)
-   }
-  }
-  return try await gauge.fetch(u,parallel:parallel)
-  }
-  let tmp:URL
-  do{tmp=try await attempt(parallel:expected.hasPrefix("sha256:"))}catch{
-   try Task.checkCancellation()
-   setStage("Повторная загрузка")
-   try await Task.sleep(nanoseconds:1_000_000_000)
-   tmp=try await attempt(parallel:false)
-  }
-  defer{try? FileManager.default.removeItem(at:tmp)}
-  transfer=nil
-  setStage("Проверка SHA-256")
-  try await verify(tmp,expected)
-  let dir=Self.folder
-  try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
-  let path=dir.appendingPathComponent("UnityTok-"+release+"-release.ipa")
-  if FileManager.default.fileExists(atPath:path.path){_ = try FileManager.default.replaceItemAt(path,withItemAt:tmp)}
-  else{try FileManager.default.moveItem(at:tmp,to:path)}
-  file=path
- }
-}
-struct Share:UIViewControllerRepresentable{
- let file:URL
- func makeUIViewController(context:Context)->UIActivityViewController{UIActivityViewController(activityItems:[file],applicationActivities:nil)}
- func updateUIViewController(_ controller:UIActivityViewController,context:Context){}
 }
 
 let graphite=Color(red:0.83,green:0.85,blue:0.91)
@@ -496,7 +418,7 @@ struct StoreTabBar:View{
 }
 
 enum StoreUpdate {
- static let installed=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.1.3"
+ static let installed=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.1.4"
  static func newer(_ entry:DataMap,than current:String)->StableIPA?{
   guard let item=StableIPA.published(entry,product:"UnityStore",repository:"https://github.com/mendeveloperr/UnityStore"),
         item.id.compare(current,options:.numeric) == .orderedDescending else{return nil}
@@ -575,7 +497,7 @@ struct Home:View {
   }
   .task(id:phase){
    while phase == .active && !Task.isCancelled{
-    if !m.busy && !m.installing && m.historical==nil{
+    if !m.busy && !m.installing{
      do{try await m.refresh()}catch{if !Task.isCancelled && m.version.isEmpty{m.error=error.localizedDescription}}
     }
     do{try await Task.sleep(nanoseconds:120_000_000_000)}catch{return}
@@ -602,39 +524,28 @@ struct Home:View {
       .padding(.horizontal,18).padding(.vertical,15).background(graphite.opacity(0.14),in:RoundedRectangle(cornerRadius:11))
     }.clipShape(RoundedRectangle(cornerRadius:32,style:.continuous)).arrive(1)
     InstallView(model:m).arrive(2)
-    ReleasePicker(latest:m.latest){entry in
-     m.choose(entry);withAnimation(motion){proxy.scrollTo("top",anchor:.top)}
-    }.padding(18).background(panel,in:RoundedRectangle(cornerRadius:24))
-     .disabled(m.installing || m.latest.isEmpty || m.busy)
     if m.admin{publisher.disabled(m.installing)}
    }.padding(.horizontal,16).padding(.vertical,12).frame(maxWidth:560).frame(maxWidth:.infinity)
   }.scrollDismissesKeyboard(.interactively)
    .onChange(of:m.installing){busy in
     if busy{withAnimation(motion){proxy.scrollTo("transfer",anchor:.center)}}
    }
-   .refreshable{if !m.busy && !m.installing && m.historical==nil{do{try await m.refresh()}catch{m.error=error.localizedDescription}}}
+   .refreshable{if !m.busy && !m.installing{do{try await m.refresh()}catch{m.error=error.localizedDescription}}}
  }
- func latest(){
-  m.run{
-   let previous=m.historical
-   m.historical=nil
-   do{try await m.refresh();if previous != nil{m.selectionID+=1}}catch{if previous?.id==m.version{m.historical=previous};throw error}
-  }
- }
+ func latest(){m.run{try await m.refresh()}}
  var hero:some View{
   HStack(spacing:10){
    VStack(alignment:.leading,spacing:9){
     HStack(spacing:6){
      Circle().fill(ink).frame(width:7,height:7)
-     Text(m.historical==nil ? "Стабильная версия":"Архивная версия").roundType(13).lineLimit(1).minimumScaleFactor(0.75)
+     Text("Стабильная версия").roundType(13).lineLimit(1).minimumScaleFactor(0.75)
     }
     Text("UnityTok").roundType(37,.heavy).lineLimit(1).minimumScaleFactor(0.7)
     HStack(spacing:9){
      if m.version.isEmpty{ProgressView().tint(ink);Text("Загрузка…").roundType(14)}
      else{
       Text(m.version).roundType(14,.heavy).monospacedDigit().padding(.horizontal,11).padding(.vertical,5).background(ink,in:Capsule()).foregroundColor(graphite)
-      if m.historical != nil{Button("К новой"){latest()}.roundType(14).disabled(m.installing || m.busy)}
-      else{Text("mentaldev").roundType(14,.semibold)}
+      Text("mentaldev").roundType(14,.semibold)
      }
     }.lineLimit(1).minimumScaleFactor(0.7)
    }.layoutPriority(1)
@@ -830,48 +741,5 @@ struct StableIPA:Identifiable{
   guard let assets=entry["assets"] as? [DataMap],let asset=assets.first(where:{$0["name"] as? String==file}),
         let url=asset["browser_download_url"] as? String,url==repository+"/releases/download/"+tag+"/"+file else{return nil}
   return StableIPA(id:version,url:url,digest:asset["digest"] as? String ?? "")
- }
-}
-struct ReleasePicker:View{
- let latest:String
- let select:(StableIPA)->Void
- @State private var entries=[StableIPA]()
- @State private var expanded=false
- @State private var loading=false
- @State private var failed=false
- var body:some View{
-  DisclosureGroup(isExpanded:$expanded){
-   VStack(alignment:.leading,spacing:10){
-    if loading{StoreWave(value:nil)}
-    else if failed{Button("Повторить загрузку"){Task{await load()}}}
-    else if entries.isEmpty{Text("Более ранних стабильных IPA пока нет.")}
-    else{
-     Text("Выбери версию для установки. Перед откатом сохрани важные данные.")
-     ForEach(entries){entry in
-      Button{select(entry)}label:{
-       HStack{Text("UnityTok "+entry.id);Spacer();Image(systemName:"arrow.up.left.circle.fill")}.padding(14).background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:16))
-      }
-     }
-    }
-   }.padding(.top,10)
-  }label:{Label("Предыдущие версии",systemImage:"clock.arrow.circlepath").foregroundColor(.white).roundType(16)}
-   .task(id:expanded ? latest:""){if expanded{await load()}}
- }
- func load()async{
-  loading=true;failed=false
-  defer{loading=false}
-  do{
-   var result=[StableIPA]()
-   for page in 1...10{
-    let url=URL(string:"https://api.github.com/repos/mendeveloperr/UnityTok-Source/releases?per_page=100&page="+String(page))!
-    let (data,response)=try await URLSession.shared.data(from:url)
-    guard (response as? HTTPURLResponse)?.statusCode==200,let rows=try JSONSerialization.jsonObject(with:data) as? [DataMap] else{throw StoreError("GitHub недоступен")}
-    for release in rows.compactMap({StableIPA.published($0)}) where release.id.compare(latest,options:.numeric) == .orderedAscending{
-     if !result.contains(where:{$0.id==release.id}){result.append(release)}
-    }
-    if rows.count<100{break}
-   }
-   entries=result.sorted{$0.id.compare($1.id,options:.numeric) == .orderedDescending}
-  }catch{failed=true}
  }
 }

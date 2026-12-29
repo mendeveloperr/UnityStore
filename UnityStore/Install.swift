@@ -6,6 +6,32 @@ import Network
 import Security
 
 // Serve the signed archive only on this device. The manifest contains no signing material.
+enum InstallManifest {
+ static func validate(_ data:Data,bundle:String,version:String,port:UInt16,key:String)throws {
+  guard data.count <= 65536,
+        let plist=try PropertyListSerialization.propertyList(from:data,format:nil) as? [String:Any],
+        let items=plist["items"] as? [[String:Any]],items.count==1,
+        let metadata=items[0]["metadata"] as? [String:Any],
+        metadata["bundle-identifier"] as? String==bundle,
+        metadata["bundle-version"] as? String==version,metadata["kind"] as? String=="software",
+        let assets=items[0]["assets"] as? [[String:Any]],assets.count==1,
+        assets[0]["kind"] as? String=="software-package",
+        assets[0]["url"] as? String=="http://127.0.0.1:\(port)/\(key).ipa" else{
+   throw StoreError("Манифест установки не соответствует подписанному UnityTok.")
+  }
+ }
+ static func preflight(_ url:URL,bundle:String,version:String,port:UInt16,key:String)async throws{
+  let expected=host+"/install.plist?p=\(port)&k=\(key)&b=\(bundle)&v=\(version)"
+  guard let parts=URLComponents(url:url,resolvingAgainstBaseURL:false),parts.scheme=="itms-services",
+        parts.queryItems?.first(where:{$0.name=="action"})?.value=="download-manifest",
+        parts.queryItems?.first(where:{$0.name=="url"})?.value==expected,
+        let manifest=URL(string:expected),manifest.scheme=="https" else{throw StoreError("Некорректная ссылка установки.")}
+  var request=URLRequest(url:manifest);request.timeoutInterval=15;request.cachePolicy = .reloadIgnoringLocalCacheData
+  let (data,response)=try await URLSession.shared.data(for:request)
+  guard (response as? HTTPURLResponse)?.statusCode==200,response.url==manifest else{throw StoreError("Сервер не вернул манифест.")}
+  try validate(data,bundle:bundle,version:version,port:port,key:key)
+ }
+}
 final class LocalPackage {
  var onTransfer:((UInt64,UInt64)->Void)?
  private var delivered=IndexSet()
@@ -13,6 +39,7 @@ final class LocalPackage {
  let key=UUID().uuidString.lowercased()
  let listener:NWListener
  let queue=DispatchQueue(label:"store.package")
+ private final class HeaderDeadline {var finished=false}
  init(_ file:URL)throws{
   self.file=file
   let config=NWParameters.tcp
@@ -31,52 +58,67 @@ final class LocalPackage {
   }
   listener.newConnectionHandler={ [weak self] c in
    guard let self else{c.cancel();return}
+   let deadline=HeaderDeadline()
    c.start(queue:self.queue)
-   self.receive(c,Data())
+   self.queue.asyncAfter(deadline:.now()+10){if !deadline.finished{c.cancel()}}
+   self.receive(c,Data(),deadline)
   }
   listener.start(queue:queue)
  }
- func receive(_ c:NWConnection,_ bytes:Data){
+ private func reject(_ c:NWConnection,_ status:String,extra:String=""){
+  let response="HTTP/1.1 "+status+"\r\n"+extra+"Content-Length: 0\r\nConnection: close\r\n\r\n"
+  c.send(content:Data(response.utf8),completion:.contentProcessed{_ in c.cancel()})
+ }
+ private func receive(_ c:NWConnection,_ bytes:Data,_ deadline:HeaderDeadline){
   c.receive(minimumIncompleteLength:1,maximumLength:8192){[weak self] chunk,_,end,err in
-   guard let self,let chunk,err==nil,bytes.count+chunk.count<=16384 else{c.cancel();return}
+   guard let self,let chunk,err==nil,bytes.count+chunk.count<=16384 else{deadline.finished=true;c.cancel();return}
    let all=bytes+chunk
    let request=String(decoding:all,as:UTF8.self)
-   guard request.contains("\r\n\r\n") else{if end{c.cancel()}else{self.receive(c,all)};return}
+   guard request.contains("\r\n\r\n") else{if end{deadline.finished=true;c.cancel()}else{self.receive(c,all,deadline)};return}
+   deadline.finished=true
    let lines=request.components(separatedBy:"\r\n")
    let head=request.hasPrefix("HEAD ")
-   guard request.hasPrefix((head ? "HEAD ":"GET ")+"/"+self.key+".ipa HTTP/"),
-         let handle=try? FileHandle(forReadingFrom:self.file),let length=try? handle.seekToEnd(),length>0 else{c.cancel();return}
+   guard request.hasPrefix((head ? "HEAD ":"GET ")+"/"+self.key+".ipa HTTP/"),let handle=try? FileHandle(forReadingFrom:self.file) else{self.reject(c,"404 Not Found");return}
+   guard let length=try? handle.seekToEnd(),length>0,length<=UInt64(Int.max) else{try? handle.close();self.reject(c,"500 Internal Server Error");return}
    var start:UInt64=0,stop=length-1,range=""
-   if let header=lines.first(where:{$0.lowercased().hasPrefix("range: bytes=")}){
-    let parts=header.dropFirst(13).split(separator:"-",omittingEmptySubsequences:false)
-    guard parts.count==2,let first=UInt64(parts[0]),first<length else{c.cancel();return}
-    start=first;stop=min(stop,UInt64(parts[1]) ?? stop)
-    guard stop>=start else{c.cancel();return}
+   if let header=lines.first(where:{$0.lowercased().hasPrefix("range:")}){
+    let value=header.dropFirst(6).trimmingCharacters(in:.whitespaces)
+    let parts=value.lowercased().hasPrefix("bytes=") ? value.dropFirst(6).split(separator:"-",omittingEmptySubsequences:false):[]
+    var valid=false
+    if parts.count==2{
+     if parts[0].isEmpty,let suffix=UInt64(parts[1]),suffix>0{
+      start=length-min(length,suffix);valid=true
+     }else if let first=UInt64(parts[0]),first<length{
+      start=first
+      if parts[1].isEmpty{valid=true}
+      else if let last=UInt64(parts[1]),last>=start{stop=min(last,length-1);valid=true}
+     }
+    }
+    guard valid else{try? handle.close();self.reject(c,"416 Range Not Satisfiable",extra:"Content-Range: bytes */\(length)\r\n");return}
     range="Content-Range: bytes \(start)-\(stop)/\(length)\r\n"
    }
-   do{try handle.seek(toOffset:start)}catch{c.cancel();return}
+   do{try handle.seek(toOffset:start)}catch{try? handle.close();c.cancel();return}
    let count=stop-start+1
    let response="HTTP/1.1 "+(range.isEmpty ? "200 OK":"206 Partial Content")+"\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n"+range+"Content-Length: \(count)\r\nConnection: close\r\n\r\n"
    c.send(content:Data(response.utf8),completion:.contentProcessed{err in
-    if head || err != nil{c.cancel();return}
+    if head || err != nil{try? handle.close();c.cancel();return}
     self.stream(c,handle,count,length,start)
    })
   }
  }
  func stream(_ c:NWConnection,_ f:FileHandle,_ left:UInt64,_ total:UInt64,_ offset:UInt64){
-  guard left>0,let data=try? f.read(upToCount:Int(min(left,262144))),!data.isEmpty else{c.cancel();return}
+  guard left>0,let data=try? f.read(upToCount:Int(min(left,262144))),!data.isEmpty else{try? f.close();c.cancel();return}
   c.send(content:data,completion:.contentProcessed{err in
-   if err != nil{c.cancel();return}
+   if err != nil{try? f.close();c.cancel();return}
    let remaining=left-UInt64(data.count)
-    let next=offset+UInt64(data.count)
-    self.delivered.insert(integersIn:Int(offset)..<Int(next))
-    self.onTransfer?(UInt64(self.delivered.count),total)
-    if remaining==0{c.send(content:nil,contentContext:.finalMessage,isComplete:true,completion:.contentProcessed{_ in c.cancel()})}
-    else{self.stream(c,f,remaining,total,next)}
+   let next=offset+UInt64(data.count)
+   self.delivered.insert(integersIn:Int(offset)..<Int(next))
+   self.onTransfer?(UInt64(self.delivered.count),total)
+   if remaining==0{try? f.close();c.send(content:nil,contentContext:.finalMessage,isComplete:true,completion:.contentProcessed{_ in c.cancel()})}
+   else{self.stream(c,f,remaining,total,next)}
   })
  }
 }
-
 
 struct Credentials {
  let container:Data
@@ -122,7 +164,7 @@ struct Credentials {
    // A fixed App ID is the only possible identity when using the same profile.
    bid=match
   }else{
-   throw StoreError("Профиль допускает несколько ID. Открой «Поверх старой версии» и выбери подписанный IPA из LCSign или укажи его Bundle ID.")
+   throw StoreError("Профиль не подходит к Bundle ID UnityTok. Выбери совместимый профиль.")
   }
   guard PackageInfo.validBundle(bid),PackageInfo.permits(match,bundle:bid) else{
    throw StoreError("Этот профиль не подходит для Bundle ID "+bid+". Проверь ID и выбери профиль от прежней установки.")
@@ -250,7 +292,7 @@ enum LocalSigner{
   }
   let signed=dir.appendingPathComponent("signed.ipa")
   stage("Упаковка IPA")
-  try fm.zipItem(at:payload,to:signed,shouldKeepParent:true,compressionMethod:.deflate)
+  try fm.zipItem(at:payload,to:signed,shouldKeepParent:true,compressionMethod:.none)
   let info=try PackageInfo.inspect(signed,requireSigned:true,expectedProfile:credentials.profile)
   try info.checkIdentity(against:original,target:credentials.bundle)
   let path=fm.temporaryDirectory.appendingPathComponent("UnityTok-signed.ipa")
@@ -261,149 +303,55 @@ enum LocalSigner{
 }
 
 private enum Pick:Int,Identifiable {
- case key,profile,source,ready,previous
+ case key,profile
  var id:Int{rawValue}
-}
-private struct SharedIPA:Identifiable{
- let file:URL
- var id:URL{file}
-}
-enum StoreMethod:String,CaseIterable{
- case certificate="Сертификат", file="Файл IPA", side="SideStore", alt="AltStore"
- var symbol:String{
-  switch self{
-   case .certificate:return "signature"
-   case .file:return "doc.fill"
-   case .side:return "square.stack.3d.up.fill"
-   case .alt:return "diamond.fill"
-  }
- }
- var tint:Color{
-  switch self{
-   case .certificate:return StoreTint.mint.color
-   case .file:return StoreTint.sky.color
-   case .side:return StoreTint.iris.color
-   case .alt:return StoreTint.peach.color
-  }
- }
 }
 struct InstallView:View {
  @ObservedObject var model:Model
- @Environment(\.accessibilityReduceMotion) private var reduced
- @Namespace private var methods
  @Environment(\.storeAccent) private var graphite
- @State private var mode=StoreMethod.certificate
  @State private var pick:Pick?
- @State private var shared:SharedIPA?
  @State private var key:Data?
  @State private var profile:Data?
  @State private var password=""
- @State private var previousID=""
- @State private var previousPrefix=""
- @State private var showPrevious=false
- @State private var imported:PackageInfo?
- @State private var result:PackageInfo?
+ @State private var configured=false
+ @State private var restored=false
  @State private var status=""
  @State private var error=false
  @State private var server:LocalPackage?
  @State private var transfer:UUID?
+ @State private var operation:UUID?
  @State private var lastPacket=Date.distantPast
  @State private var sent:Double?
- @State private var instructions=false
- private var motion:Animation{StoreMotion.navigation(reduced)}
- private var ready:Bool{key != nil && profile != nil && (imported != nil || !model.url.isEmpty)}
+ private var ready:Bool{key != nil && profile != nil && !model.version.isEmpty}
  private var active:Bool{model.installing || model.busy}
  private var progress:Double?{model.fraction ?? sent}
  var body:some View {
   VStack(alignment:.leading,spacing:12){
-   Text("Способ установки").roundType(22,.heavy).padding(.leading,4)
-   VStack(spacing:6){
-    HStack(spacing:6){method(.certificate);method(.file)}
-    HStack(spacing:6){method(.side);method(.alt)}
-   }.clipShape(RoundedRectangle(cornerRadius:30,style:.continuous)).disabled(active)
-   VStack(alignment:.leading,spacing:13){
-    switch mode{
-     case .certificate:certificate
-     case .side:sideStore
-     case .alt:altStore
-     case .file:files
-    }
-   }.roundType(15,.medium).card().disabled(active).id(mode)
-    .transition(StoreMotion.enter(reduced))
+   Text("Установка").roundType(22,.heavy).padding(.leading,4)
+   certificate.roundType(15,.medium).card().disabled(active)
    if !status.isEmpty || !model.status.isEmpty || model.installing{
-    progressCard.id("transfer").transition(StoreMotion.enter(reduced))
+    progressCard.id("transfer")
    }
-   if let result {
-    VStack(alignment:.leading,spacing:12){
-     Label("IPA для установки",systemImage:"shippingbox.fill").roundType(19)
-     Text(result.bundle+" · Сборка "+result.version).roundType(14,.medium).foregroundColor(muted)
-     if result.bundle != PackageInfo.unityTokID{
-      Text("Для обновления Bundle ID должен совпасть с прежним UnityTok. При другом ID появится отдельное приложение.").roundType(14,.medium).foregroundColor(muted)
-     }
-     Text(PackageInfo.root+PackageInfo.executable).roundType(13,.medium).foregroundColor(muted)
-     Text("iOS проверит подпись. До конца передачи оставь UnityStore открытым. Для манифеста сервер получит App ID, номер сборки, порт и случайный путь. Сам IPA останется на iPhone.").roundType(14,.medium).foregroundColor(muted)
-     action("Установить на iPhone","arrow.down.to.line"){install(result)}
-     action("Сохранить IPA","square.and.arrow.up",secondary:true){shared=SharedIPA(file:result.file)}
-    }.card().disabled(active).transition(StoreMotion.enter(reduced))
-   }
-  }.animation(motion,value:mode).animation(motion,value:result?.file)
-   .animation(motion,value:model.installing)
-   .task(id:transfer){
-    guard let id=transfer else{return}
-    while !Task.isCancelled && transfer==id{
-     do{try await Task.sleep(nanoseconds:5_000_000_000)}catch{return}
-     if transfer==id && Date().timeIntervalSince(lastPacket)>90{
-      fail("iOS не завершила передачу. Повтори попытку или сохрани подписанный IPA.")
-      return
-     }
-    }
-   }
-   .sheet(item:$pick){choice in StoreFilePicker{url in
-    pick=nil
-    if let url{receive(url,choice)}
-   }}
-   .sheet(item:$shared){Share(file:$0.file)}
-   .onChange(of:model.selectionID){_ in
-    if !model.installing{discardImported();reset()}
-   }
-   .onChange(of:model.version){_ in
-    if !model.installing && imported==nil && transfer==nil{result=nil;status=""}
-   }
- }
- func method(_ item:StoreMethod)->some View {
-  let selected=mode==item
-  return Button{
-   guard !selected else{return}
-   mode=item
-   if transfer==nil{status="";error=false;sent=nil}
-  }label:{
-   VStack(alignment:.leading,spacing:10){
-    HStack{
-     Image(systemName:item.symbol).roundType(21,.bold).frame(width:28,height:26)
-     Spacer(minLength:0)
-     if selected{
-      Image(systemName:"checkmark").roundType(13,.heavy).frame(width:26,height:26)
-       .foregroundColor(graphite).background(ink,in:Circle())
-       .matchedGeometryEffect(id:"chosen",in:methods)
-     }
-    }
-    Text(item.rawValue).roundType(17,.heavy).lineLimit(1).minimumScaleFactor(0.7)
-   }.padding(.horizontal,15).padding(.vertical,12).frame(maxWidth:.infinity,alignment:.leading)
-    .foregroundColor(selected ? ink:item.tint)
-    .background(alignment:.trailing){
-     Image(systemName:item.symbol).font(.system(size:76,weight:.bold))
-      .foregroundColor((selected ? ink:item.tint).opacity(0.09)).rotationEffect(.degrees(-15)).offset(x:13,y:16)
-    }
-    .background(selected ? graphite:panel)
-    .clipShape(RoundedRectangle(cornerRadius:selected ? 23:12,style:.continuous))
-  }.accessibilityAddTraits(selected ? .isSelected:[])
- }
- func action(_ title:String,_ symbol:String,secondary:Bool=false,_ run:@escaping ()->Void)->some View {
-  Button(action:run){
-   Label(title,systemImage:symbol).roundType(16).multilineTextAlignment(.center)
-    .padding(.horizontal,10).frame(maxWidth:.infinity,minHeight:54)
-    .foregroundColor(secondary ? graphite:ink).background(secondary ? surface:graphite,in:Capsule())
   }
+  .task{
+   guard !restored else{return};restored=true
+   if let saved=SavedSigningMaterial.load(){
+    key=saved.key;profile=saved.profile;password=saved.password;configured=true
+   }
+  }
+  .task(id:transfer){
+   guard let id=transfer else{return}
+   while !Task.isCancelled && transfer==id{
+    do{try await Task.sleep(nanoseconds:5_000_000_000)}catch{return}
+    if transfer==id && Date().timeIntervalSince(lastPacket)>90{
+     fail("iOS не завершила передачу. Повтори установку.");return
+    }
+   }
+  }
+  .sheet(item:$pick){choice in StoreFilePicker{url in
+   pick=nil
+   if let url{receive(url,choice)}
+  }}
  }
  private func picker(_ kind:Pick,_ title:String,_ symbol:String,_ selected:Bool=false)->some View {
   Button{pick=kind}label:{
@@ -415,45 +363,33 @@ struct InstallView:View {
    }.padding(.horizontal,14).frame(minHeight:56).background(surface,in:RoundedRectangle(cornerRadius:12))
   }
  }
- private var previousInstall:some View{
-  DisclosureGroup(isExpanded:$showPrevious){
-   VStack(alignment:.leading,spacing:10){
-    Text("Если в LCSign менялся Bundle ID, выбери старый подписанный IPA. Из него возьмём только ID и префикс подписи.").roundType(14,.medium).foregroundColor(muted)
-    picker(.previous,"Выбрать старый IPA","doc.badge.clock",!previousPrefix.isEmpty)
-    if previousPrefix.isEmpty{
-     TextField("Bundle ID из LCSign",text:$previousID)
-      .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.asciiCapable)
-      .padding(14).background(canvas,in:RoundedRectangle(cornerRadius:16))
-      .onChange(of:previousID){_ in if !active{reset()}}
-    }else{
-     Text(previousID).roundType(15).textSelection(.enabled)
-    }
-    if !previousID.isEmpty{
-     Button("Вернуть автовыбор"){previousID="";previousPrefix="";reset()}.foregroundColor(graphite)
-    }
-   }.padding(.top,10)
-  }label:{Label("Поверх старой версии",systemImage:"arrow.triangle.2.circlepath").roundType(16,.bold)}
- }
  var certificate:some View{
-  Group{
-   Text("Подпись на iPhone").roundType(19,.heavy)
-   VStack(spacing:3){
-    picker(.source,imported==nil ? (model.version.isEmpty ? "Выбрать IPA":"UnityTok "+model.version+" · Сменить IPA"):"Файл · "+(imported?.file.lastPathComponent ?? ""),"shippingbox",imported != nil)
-    picker(.key,key==nil ? "Сертификат .p12 или .pfx":"Заменить сертификат","key.fill",key != nil)
-    picker(.profile,profile==nil ? "Профиль .mobileprovision":"Заменить профиль","doc.badge.gearshape",profile != nil)
-   }.clipShape(RoundedRectangle(cornerRadius:24))
-   if imported != nil {
-    Button("Вернуться к версии из магазина"){discardImported();reset()}.frame(minHeight:44)
+  VStack(alignment:.leading,spacing:13){
+   Text("UnityTok на iPhone").roundType(19,.heavy)
+   if configured{
+    HStack{
+     Label("Сертификат сохранён",systemImage:"checkmark.seal.fill").foregroundColor(graphite)
+     Spacer()
+     Button("Изменить"){configured=false}.foregroundColor(graphite)
+    }
+   }else{
+    VStack(spacing:3){
+     picker(.key,key==nil ? "Сертификат .p12 или .pfx":"Заменить сертификат","key.fill",key != nil)
+     picker(.profile,profile==nil ? "Профиль .mobileprovision":"Заменить профиль","doc.badge.gearshape",profile != nil)
+    }.clipShape(RoundedRectangle(cornerRadius:24))
+    SecureField("Пароль сертификата",text:$password).textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
+     .padding(16).background(canvas,in:RoundedRectangle(cornerRadius:18))
+    Text("Сертификат, профиль и пароль сохраняются только в Keychain на iPhone.").roundType(14,.medium).foregroundColor(muted)
+    if key != nil || profile != nil{
+     Button("Удалить сертификат"){SavedSigningMaterial.clear();key=nil;profile=nil;password="";configured=false;status=""}
+      .foregroundColor(muted)
+    }
    }
-   previousInstall
-   SecureField("Пароль сертификата",text:$password).textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
-    .padding(16).background(canvas,in:RoundedRectangle(cornerRadius:18))
-    .overlay(RoundedRectangle(cornerRadius:18).stroke(highlight,lineWidth:1))
-   Text("Без пароля оставь поле пустым. Ключ остаётся на iPhone.").roundType(14,.medium).foregroundColor(muted)
-   action(imported != nil || model.file != nil ? "Подписать IPA":"Скачать и подписать","signature"){sign()}.disabled(!ready)
-   if result==nil{
-    Button{pick = .ready}label:{Label("Уже есть подписанный IPA",systemImage:"checkmark.seal").frame(maxWidth:.infinity,minHeight:44)}.foregroundColor(graphite)
-   }
+   Button{sign()}label:{
+    Label("Установить UnityTok",systemImage:"arrow.down.to.line")
+     .roundType(16).frame(maxWidth:.infinity,minHeight:54)
+     .foregroundColor(ink).background(graphite,in:Capsule())
+   }.disabled(!ready)
   }
  }
  var progressCard:some View{
@@ -469,149 +405,61 @@ struct InstallView:View {
    if transfer != nil{Button("Завершить передачу"){stop();status="Передача остановлена"}.frame(minHeight:44)}
   }.foregroundColor(error ? Color(red:1,green:0.76,blue:0.69):graphite).card(surface)
  }
- var sideStore:some View{
-  Group{
-   Text("SideStore").roundType(21,.heavy)
-   Text("Для настроенного SideStore включи LocalDevVPN. Первичная настройка требует компьютера.").foregroundColor(muted)
-   action("Открыть в SideStore","arrow.up.forward"){handoff("sidestore")}.disabled(model.url.isEmpty)
-   Link("Настроить SideStore",destination:URL(string:"https://docs.sidestore.io/docs/installation/install")!).frame(minHeight:44)
-  }
- }
- var altStore:some View{
-  Group{
-   Text("AltStore Classic").roundType(21,.heavy)
-   Text("Оставь AltServer на компьютере включённым. UnityStore не запрашивает пароль Apple ID.").foregroundColor(muted)
-   action("Открыть в AltStore","diamond.fill"){handoff("altstore-classic")}.disabled(model.url.isEmpty)
-   DisclosureGroup(isExpanded:$instructions.animation(motion)){
-    VStack(alignment:.leading,spacing:12){
-     Text("Установи AltServer по инструкции для своей системы, подключи iPhone по USB и подтверди доверие к компьютеру.")
-     HStack{guideLink("Windows","windows");guideLink("macOS","macos")}
-     Text("Выбери Install AltStore в меню AltServer, укажи iPhone и войди через Apple ID. Подтверди доверие к профилю на iPhone. Если iOS попросит, включи режим разработчика.")
-     Text("Открой UnityTok через кнопку выше или выбери сохранённый IPA через «+» в My Apps.")
-    }.padding(.top,10)
-   }label:{Label("Как настроить AltStore",systemImage:"book.closed.fill")}
-  }
- }
- var files:some View{
-  Group{
-   Text("Файл на iPhone").roundType(21,.heavy)
-   Text("Выбирай только IPA UnityTok из источника, которому доверяешь. Для своего файла проверяется структура, но не происхождение.").foregroundColor(muted)
-   VStack(spacing:3){
-    picker(.source,"Выбрать IPA для подписи","doc.badge.plus")
-    picker(.ready,"Установить подписанный IPA","checkmark.seal")
-   }.clipShape(RoundedRectangle(cornerRadius:24))
-   if let imported{action("Поделиться своим IPA","square.and.arrow.up",secondary:true){shared=SharedIPA(file:imported.file)}}
-   Divider()
-   Text("Из магазина").roundType(19,.heavy)
-   action("Сохранить UnityTok "+model.version,"square.and.arrow.up"){exportIPA()}.disabled(model.url.isEmpty)
-   if model.historical==nil {
-    Link(destination:URL(string:"https://t.me/unitytokbot?start=ipa")!){
-     Label("Получить IPA в Telegram",systemImage:"paperplane.fill").roundType(15).frame(maxWidth:.infinity,minHeight:48).background(surface,in:Capsule())
-    }
-   }
-  }
- }
- func handoff(_ scheme:String){
-  var c=URLComponents()
-  c.scheme=scheme;c.host="install"
-  var q=[URLQueryItem(name:"url",value:model.url)]
-  if scheme=="altstore-classic",model.digest.hasPrefix("sha256:"){q.append(URLQueryItem(name:"sha256",value:String(model.digest.dropFirst(7))))}
-  c.queryItems=q
-  guard let url=c.url else{return}
-  UIApplication.shared.open(url,options:[:]){ok in
-   if !ok{fail("Приложение не открылось. Проверь его установку или сохрани IPA во вкладке «Файл».")}
-  }
- }
- func guideLink(_ label:String,_ platform:String)->some View{
-  Link(destination:URL(string:"https://faq.altstore.io/altstore-classic/how-to-install-altstore-"+platform)!){
-   Label(label,systemImage:"arrow.up.right").roundType(14).frame(maxWidth:.infinity,minHeight:44).background(.white.opacity(0.08),in:Capsule())
-  }
- }
-
  func stop(){
   server?.listener.cancel()
-  transfer=nil;server=nil;model.installing=false;sent=nil
+  transfer=nil;server=nil;model.installing=false;sent=nil;model.setStage("")
  }
  func fail(_ message:String){
-  stop();error=true;status=message
- }
- func reset(){
-  stop();result=nil;status="";error=false
- }
- func discardImported(){
-  if let imported{try? FileManager.default.removeItem(at:imported.file)}
-  imported=nil
+  operation=nil;stop();error=true;status=message
  }
  private func receive(_ url:URL,_ choice:Pick){
-  reset();model.installing=true;status="Проверка файла"
+  stop();model.installing=true;status="Проверка файла";error=false
   Task{
-   defer{model.installing=false}
+   defer{model.installing=false;try? FileManager.default.removeItem(at:url)}
    do{
     let ext=url.pathExtension.lowercased()
-    if choice == .key || choice == .profile{
-     let isKey=choice == .key
-     guard isKey ? ["p12","pfx"].contains(ext):ext=="mobileprovision" else{
-      throw StoreError(isKey ? "Выбери .p12 или .pfx.":"Выбери .mobileprovision.")
-     }
-     let data=try await Task.detached(priority:.userInitiated){()->Data in
-      defer{try? FileManager.default.removeItem(at:url)}
-      let handle=try FileHandle(forReadingFrom:url)
-      defer{try? handle.close()}
-      guard let data=try handle.read(upToCount:5000001),!data.isEmpty,data.count<=5000000 else{throw StoreError("Проверь размер файла. Максимум 5 МБ.")}
-      if !isKey{_ = try Credentials.decodeProfile(data)}
-      return data
-     }.value
-     if isKey{key=data}else{profile=data}
-     status=""
-    }else{
-     guard ext=="ipa" else{throw StoreError("Выбери файл .ipa.")}
-     if choice == .previous{
-      let old=try await Task.detached(priority:.userInitiated){try PackageInfo.inspect(url,requireSigned:true)}.value
-      try? FileManager.default.removeItem(at:url)
-      previousID=old.bundle;previousPrefix=old.signingPrefix;showPrevious=true
-      status="Для обновления выбран "+old.bundle
-      return
-     }
-     let signed=choice == .ready
-     let info=try await Task.detached(priority:.userInitiated){try PackageInfo.inspect(url,requireSigned:signed)}.value
-     discardImported()
-     imported=info
-     if signed{
-      result=info;status="В архиве есть профиль. Подтверди установку ниже."
-     }else{mode = .certificate;status="Выбран "+url.lastPathComponent}
+    let isKey=choice == .key
+    guard isKey ? ["p12","pfx"].contains(ext):ext=="mobileprovision" else{
+     throw StoreError(isKey ? "Выбери .p12 или .pfx.":"Выбери .mobileprovision.")
     }
-   }catch{try? FileManager.default.removeItem(at:url);fail(error.localizedDescription)}
-  }
- }
- func exportIPA(){
-  model.installing=true;status="Подготовка IPA";error=false;sent=nil
-  Task{
-   defer{model.installing=false}
-   do{let file=try await model.obtain();shared=SharedIPA(file:file);status=""}
-   catch{fail(error.localizedDescription)}
+    let data=try await Task.detached(priority:.userInitiated){()->Data in
+     let handle=try FileHandle(forReadingFrom:url);defer{try? handle.close()}
+     guard let bytes=try handle.read(upToCount:5_000_001),!bytes.isEmpty,bytes.count<=5_000_000 else{throw StoreError("Проверь размер файла. Максимум 5 МБ.")}
+     if !isKey{_ = try Credentials.decodeProfile(bytes)}
+     return bytes
+    }.value
+    if isKey{key=data}else{profile=data}
+    configured=false;status=""
+   }catch{fail(error.localizedDescription)}
   }
  }
  func sign(){
   UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
-  guard let key,let profile,ready else{return}
-  reset()
-  model.installing=true;status="Проверка сертификата и профиля"
-  let secret=password
-  let prior=previousID,team=previousPrefix,source=imported?.bundle ?? PackageInfo.unityTokID
+  guard let key,let profile,ready,!active else{return}
+  stop();error=false
+  let id=UUID(),version=model.version,secret=password
+  operation=id;model.installing=true;status="Проверка сертификата и профиля"
   Task{
-   defer{model.installing=false}
    do{
     let pair=try await Task.detached(priority:.userInitiated){
-     try Credentials.prepare(key,profile,secret,previous:prior,previousPrefix:team,source:source)
+     try Credentials.prepare(key,profile,secret,previous:"",previousPrefix:"",source:PackageInfo.unityTokID)
     }.value
-    status="Профиль до "+pair.expiry.formatted(date:.numeric,time:.omitted)
-    let file:URL
-    if let imported{file=imported.file}else{file=try await model.obtain()}
-    let info=try await Task.detached(priority:.userInitiated){try LocalSigner.sign(file,pair){message in
-     DispatchQueue.main.async{if model.installing{status=message}}
-    }}.value
-    self.key=nil;self.profile=nil;password=""
-    result=info;status="IPA подписан. Теперь его можно установить."
+    try SavedSigningMaterial(key:key,profile:profile,password:secret).save()
+    configured=true
+    let file=try await MobileBuild.obtain(version:version,stage:{label in
+     if operation==id{model.setStage(label)}
+    },progress:{done,total in
+     if operation==id{model.report(done,total)}
+    })
+    defer{try? FileManager.default.removeItem(at:file)}
+    model.setStage("Подготовка подписи")
+    let info=try await Task.detached(priority:.userInitiated){
+     try LocalSigner.sign(file,pair){message in
+      DispatchQueue.main.async{if operation==id{model.setStage(message)}}
+     }
+    }.value
+    operation=nil;model.setStage("")
+    install(info)
    }catch{fail(error.localizedDescription)}
   }
  }
@@ -625,9 +473,10 @@ struct InstallView:View {
    package.onTransfer={bytes,total in
     DispatchQueue.main.async{
      guard transfer==id else{return}
+     lastPacket=Date()
      let ratio=Double(bytes)/Double(total)
      if let last=sent,ratio<last+0.005 && ratio<1{return}
-     lastPacket=Date();sent=ratio;status="Передача файла в iOS"
+     sent=ratio;status="Передача файла в iOS"
      if bytes==total{
       status="Файл передан. Проверь результат установки на экране «Домой»."
       transfer=nil;model.installing=false
@@ -637,11 +486,19 @@ struct InstallView:View {
    }
    package.start(bundle:info.bundle,version:info.version){url in DispatchQueue.main.async{
     guard transfer==id else{return}
-    guard let url else{fail("Не удалось открыть локальный порт.");return}
-    UIApplication.shared.open(url,options:[:]){ok in
-     guard transfer==id,sent==nil else{return}
-     if ok{status="Подтверди установку в iOS. Оставь UnityStore открытым."}
-     else{fail("iOS не открыла установщик. Сохрани IPA через «Файлы».")}
+    guard let url,let port=package.listener.port?.rawValue else{fail("Не удалось открыть локальный порт.");return}
+    status="Проверка манифеста установки"
+    Task{
+     do{
+      try await InstallManifest.preflight(url,bundle:info.bundle,version:info.version,port:port,key:package.key)
+      guard transfer==id else{return}
+      lastPacket=Date()
+      UIApplication.shared.open(url,options:[:]){ok in
+       guard transfer==id,sent==nil else{return}
+       if ok{status="Подтверди установку в iOS. Оставь UnityStore открытым."}
+       else{fail("iOS не открыла установщик. Повтори установку.")}
+      }
+     }catch{if transfer==id{fail(error.localizedDescription)}}
     }
    }}
   }catch{fail(error.localizedDescription)}
