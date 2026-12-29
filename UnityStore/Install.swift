@@ -143,7 +143,13 @@ struct Credentials {
   return plist
  }
 
- static func prepare(_ file:Data,_ profile:Data,_ password:String,previous:String="",previousPrefix:String="",source:String=PackageInfo.unityTokID)throws->Credentials {
+ struct Mismatch:LocalizedError {
+  let allowed:String
+  var errorDescription:String? {
+   "Профиль разрешает "+allowed+". Для обновления нужен "+PackageInfo.unityTokID+" или подходящий универсальный профиль с прежним префиксом App ID. Выбери другой профиль или скачай IPA для LCSign."
+  }
+ }
+ static func prepare(_ file:Data,_ profile:Data,_ password:String)throws->Credentials {
   let plist=try decodeProfile(profile)
   guard !password.utf8.contains(0),file.count<=5000000,!file.isEmpty else{throw StoreError("Проверь файл и символы в пароле.")}
   guard let certs=plist["DeveloperCertificates"] as? [Data],!certs.isEmpty,
@@ -151,24 +157,8 @@ struct Credentials {
         var ent=plist["Entitlements"] as? DataMap,let app=ent["application-identifier"] as? String,
         let dot=app.firstIndex(of:".") else{throw StoreError("В профиле нет сертификатов или App ID.")}
   let prefix=String(app[...dot]),match=String(app[app.index(after:dot)...])
-  guard previousPrefix.isEmpty || previousPrefix==String(app[..<dot]) else{
-   throw StoreError("Старый IPA подписан с другим префиксом App ID. Выбери профиль, который использовался в LCSign.")
-  }
-  let requested=previous.trimmingCharacters(in:.whitespacesAndNewlines)
-  let bid:String
-  if !requested.isEmpty{
-   bid=requested
-  }else if PackageInfo.permits(match,bundle:source){
-   bid=source
-  }else if PackageInfo.validBundle(match){
-   // A fixed App ID is the only possible identity when using the same profile.
-   bid=match
-  }else{
-   throw StoreError("Профиль не подходит к Bundle ID UnityTok. Выбери совместимый профиль.")
-  }
-  guard PackageInfo.validBundle(bid),PackageInfo.permits(match,bundle:bid) else{
-   throw StoreError("Этот профиль не подходит для Bundle ID "+bid+". Проверь ID и выбери профиль от прежней установки.")
-  }
+  let bid=PackageInfo.unityTokID
+  guard prefix.count>1,PackageInfo.permits(match,bundle:bid) else{throw Mismatch(allowed:match)}
   guard bid != Bundle.main.bundleIdentifier else{
    throw StoreError("Это Bundle ID самого UnityStore. Выбери профиль UnityTok.")
   }
@@ -214,8 +204,8 @@ struct PackageInfo {
  static func permits(_ pattern:String,bundle:String)->Bool{
   pattern==bundle || pattern=="*" || (pattern.hasSuffix(".*") && bundle.hasPrefix(String(pattern.dropLast())))
  }
- func checkIdentity(against original:PackageInfo,target:String?=nil)throws{
-  guard bundle==(target ?? original.bundle),version==original.version,shortVersion==original.shortVersion else{
+ func checkIdentity(against original:PackageInfo)throws{
+  guard bundle==Self.unityTokID,bundle==original.bundle,version==original.version,shortVersion==original.shortVersion else{
    throw StoreError("После подписи изменился Bundle ID или версия UnityTok. Установка остановлена.")
   }
  }
@@ -247,6 +237,7 @@ struct PackageInfo {
         let short=info["CFBundleShortVersionString"] as? String,!short.isEmpty,
         info["CFBundleExecutable"] as? String == executable,
         archive[root+executable]?.type == .file else{throw StoreError("Выбери исходный IPA UnityTok с модулем и путём "+root+executable+".")}
+  guard bid==unityTokID else{throw StoreError("Загруженный IPA содержит другой Bundle ID. Установка остановлена.")}
   var signingPrefix=""
   let embedded=(archive[root+"embedded.mobileprovision"]?.uncompressedSize ?? 0)>0 && (archive[root+"_CodeSignature/CodeResources"]?.uncompressedSize ?? 0)>0
   if requireSigned || expectedProfile != nil {
@@ -267,6 +258,7 @@ enum LocalSigner{
  static func sign(_ ipa:URL,_ credentials:Credentials,_ stage:@escaping (String)->Void)throws->PackageInfo{
   let fm=FileManager.default
   let original=try PackageInfo.inspect(ipa)
+  guard original.bundle==credentials.bundle else{throw StoreError("Профиль не соответствует исходному IPA.")}
   let dir=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try fm.createDirectory(at:dir,withIntermediateDirectories:true)
   defer{try? fm.removeItem(at:dir)}
@@ -282,8 +274,7 @@ enum LocalSigner{
   let app=extracted.appendingPathComponent(PackageInfo.root,isDirectory:true)
   stage("Подпись на iPhone")
   guard Zsign.sign(appPath:app.path,provisionPath:prov.path,p12Path:key.path,p12Password:credentials.temporary,
-                   entitlementsPath:ent.path,customIdentifier:original.bundle==credentials.bundle ? "" : credentials.bundle,
-                   removeProvision:false,completion:{_ in}) else{
+                   entitlementsPath:ent.path,removeProvision:false,completion:{_ in}) else{
    throw StoreError("Ключ и профиль подходят. Не удалось подписать содержимое IPA. Проверь свободное место и исходный файл.")
   }
   guard (try? Data(contentsOf:app.appendingPathComponent("embedded.mobileprovision")))==credentials.profile,
@@ -294,7 +285,7 @@ enum LocalSigner{
   stage("Упаковка IPA")
   try fm.zipItem(at:payload,to:signed,shouldKeepParent:true,compressionMethod:.none)
   let info=try PackageInfo.inspect(signed,requireSigned:true,expectedProfile:credentials.profile)
-  try info.checkIdentity(against:original,target:credentials.bundle)
+  try info.checkIdentity(against:original)
   let path=fm.temporaryDirectory.appendingPathComponent("UnityTok-signed.ipa")
   if fm.fileExists(atPath:path.path){_ = try fm.replaceItemAt(path,withItemAt:signed)}
   else{try fm.moveItem(at:signed,to:path)}
@@ -313,6 +304,7 @@ struct InstallView:View {
  @State private var key:Data?
  @State private var profile:Data?
  @State private var password=""
+ @State private var profileMismatch=false
  @State private var configured=false
  @State private var restored=false
  @State private var status=""
@@ -402,6 +394,13 @@ struct InstallView:View {
    }
    if model.installing || transfer != nil || progress != nil{StoreWave(value:progress)}
    if !model.amount.isEmpty{Text(model.amount).roundType(14).foregroundColor(muted)}
+   if profileMismatch,!model.version.isEmpty,
+      let link=URL(string:repo+"/releases/download/v"+model.version+"/UnityTok-"+model.version+"-release.ipa"){
+    Link(destination:link){
+     Label("Скачать IPA для LCSign",systemImage:"arrow.down.doc").roundType(15,.bold)
+      .frame(maxWidth:.infinity,minHeight:48).foregroundColor(ink).background(graphite,in:Capsule())
+    }
+   }
    if transfer != nil{Button("Завершить передачу"){stop();status="Передача остановлена"}.frame(minHeight:44)}
   }.foregroundColor(error ? Color(red:1,green:0.76,blue:0.69):graphite).card(surface)
  }
@@ -413,7 +412,7 @@ struct InstallView:View {
   operation=nil;stop();error=true;status=message
  }
  private func receive(_ url:URL,_ choice:Pick){
-  stop();model.installing=true;status="Проверка файла";error=false
+  stop();profileMismatch=false;model.installing=true;status="Проверка файла";error=false
   Task{
    defer{model.installing=false;try? FileManager.default.removeItem(at:url)}
    do{
@@ -436,13 +435,13 @@ struct InstallView:View {
  func sign(){
   UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
   guard let key,let profile,ready,!active else{return}
-  stop();error=false
+  stop();profileMismatch=false;error=false
   let id=UUID(),version=model.version,secret=password
   operation=id;model.installing=true;status="Проверка сертификата и профиля"
   Task{
    do{
     let pair=try await Task.detached(priority:.userInitiated){
-     try Credentials.prepare(key,profile,secret,previous:"",previousPrefix:"",source:PackageInfo.unityTokID)
+     try Credentials.prepare(key,profile,secret)
     }.value
     try SavedSigningMaterial(key:key,profile:profile,password:secret).save()
     configured=true
@@ -460,6 +459,8 @@ struct InstallView:View {
     }.value
     operation=nil;model.setStage("")
     install(info)
+   }catch let mismatch as Credentials.Mismatch{
+    configured=false;profileMismatch=true;fail(mismatch.localizedDescription)
    }catch{fail(error.localizedDescription)}
   }
  }
