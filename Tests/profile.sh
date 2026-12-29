@@ -30,13 +30,12 @@ try original.checkIdentity(against:original)
 for changed in [fixture("other.app","482034","48.2.0"),fixture(pair.bundle,"1","48.2.0"),fixture(pair.bundle,"482034","1.0")]{
  do{try changed.checkIdentity(against:original);fatalError("Accepted modified identity")}catch is StoreError{}
 }
-for file in ["foreign.cms","foreignPrefix.cms"] {
- do{_ = try Credentials.prepare(p12,read(file),"test");fatalError("Would install a second app")}
- catch let mismatch as Credentials.Mismatch{
-  precondition(mismatch.allowed.hasPrefix("com.example."))
- }
-}
-print("LCSign upgrade: original ID retained, unrelated fixed and wildcard profiles rejected")
+let fixed=try Credentials.prepare(p12,read("foreign.cms"),"test")
+let fixedRights=try PropertyListSerialization.propertyList(from:fixed.entitlements,format:nil) as! DataMap
+precondition(fixed.bundle==original.bundle)
+precondition(fixedRights["application-identifier"] as? String=="TEAM.com.example.other")
+precondition(fixedRights["keychain-access-groups"] as? [String]==["TEAM.com.example.other"])
+do{_ = try Credentials.prepare(p12,read("foreignPrefix.cms"),"test");fatalError("Invalid wildcard")}catch is StoreError{}
 for file in ["expired.cms","store.cms","other.cms"] {
  do{_ = try Credentials.prepare(p12,read(file),"test");fatalError("Accepted invalid pair")}
  catch let e as StoreError{print(e.reason)}
@@ -44,8 +43,10 @@ for file in ["expired.cms","store.cms","other.cms"] {
 print("Profile selection, dates, distribution and wildcard tests passed")
 SWIFT
 } > "$dir/main.swift"
-cc -c UnityStore/UnitySigner.c -o "$dir/us.o"
-swiftc -import-objc-header UnityStore/UnitySigner.h "$dir/main.swift" "$dir/us.o" -lcrypto -o "$dir/check"
+base=$(brew --prefix openssl@3)
+export PATH="$base/bin:$PATH"
+cc -I"$base/include" -c UnityStore/UnitySigner.c -o "$dir/us.o"
+swiftc -import-objc-header UnityStore/UnitySigner.h "$dir/main.swift" "$dir/us.o" -L"$base/lib" -lcrypto -o "$dir/check"
 cd "$dir"
 for id in a b; do
  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=test$id" -keyout "$id.key" -out "$id.pem" 2>/dev/null

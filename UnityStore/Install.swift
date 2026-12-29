@@ -143,12 +143,6 @@ struct Credentials {
   return plist
  }
 
- struct Mismatch:LocalizedError {
-  let allowed:String
-  var errorDescription:String? {
-   "Профиль разрешает "+allowed+". Для обновления нужен "+PackageInfo.unityTokID+" с прежним префиксом App ID. Выбери другой профиль."
-  }
- }
  static func prepare(_ file:Data,_ profile:Data,_ password:String)throws->Credentials {
   let plist=try decodeProfile(profile)
   guard !password.utf8.contains(0),file.count<=5000000,!file.isEmpty else{throw StoreError("Проверь файл и символы в пароле.")}
@@ -158,13 +152,15 @@ struct Credentials {
         let dot=app.firstIndex(of:".") else{throw StoreError("В профиле нет сертификатов или App ID.")}
   let prefix=String(app[...dot]),match=String(app[app.index(after:dot)...])
   let bid=PackageInfo.unityTokID
-  guard prefix.count>1,PackageInfo.permits(match,bundle:bid) else{throw Mismatch(allowed:match)}
+  // An explicit App ID belongs to the signature. Never rename the IPA to match it.
+  guard prefix.count>1,PackageInfo.validBundle(match) || PackageInfo.permits(match,bundle:bid) else{throw StoreError("Некорректный App ID или несовместимый шаблон профиля.")}
+  let signingID=PackageInfo.validBundle(match) ? app : prefix+bid
   guard bid != Bundle.main.bundleIdentifier else{
    throw StoreError("Это Bundle ID самого UnityStore. Выбери профиль UnityTok.")
   }
-  ent["application-identifier"]=prefix+bid
+  ent["application-identifier"]=signingID
   if let groups=ent["keychain-access-groups"] as? [String],groups.contains(prefix+"*"){
-   ent["keychain-access-groups"]=groups.map{$0==prefix+"*" ? prefix+bid : $0}
+   ent["keychain-access-groups"]=groups.map{$0==prefix+"*" ? signingID : $0}
   }
   let xml=try PropertyListSerialization.data(fromPropertyList:ent,format:.xml,options:0)
   let secret=UUID().uuidString
@@ -248,7 +244,7 @@ struct PackageInfo {
    guard let ent=profile["Entitlements"] as? DataMap,let app=ent["application-identifier"] as? String,let dot=app.firstIndex(of:".") else{throw StoreError("В профиле не найден App ID.")}
    let allowed=String(app[app.index(after:dot)...])
    signingPrefix=String(app[..<dot])
-   guard permits(allowed,bundle:bid) else{throw StoreError("App ID в профиле не подходит для этого IPA.")}
+   guard !signingPrefix.isEmpty,validBundle(allowed) || permits(allowed,bundle:bid) else{throw StoreError("App ID в профиле не подходит для этого IPA.")}
   }
   return PackageInfo(file:url,bundle:bid,version:version,signed:embedded,shortVersion:short,signingPrefix:signingPrefix)
  }
