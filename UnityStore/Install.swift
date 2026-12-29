@@ -447,8 +447,6 @@ struct InstallView:View {
     }.value
     operation=nil;model.setStage("")
     install(info)
-   }catch let mismatch as Credentials.Mismatch{
-    configured=false;fail(mismatch.localizedDescription)
    }catch{fail(error.localizedDescription)}
   }
  }
