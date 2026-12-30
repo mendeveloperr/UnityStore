@@ -10,7 +10,7 @@ import PackageDescription
 let package=Package(name:"MobileRoundTrip",platforms:[.macOS(.v13)],dependencies:[.package(path:"$zipfoundation")],targets:[.executableTarget(name:"Check",dependencies:[.product(name:"ZIPFoundation",package:"ZIPFoundation")])])
 SWIFT
 {
- sed -n '/^import Foundation$/,/^ @MainActor static func obtain(/{ /^ @MainActor static func obtain(/!p; }' "$root/UnityStore/MobileBuild.swift"
+ sed -n '/^import Foundation$/,/^ struct Estimate{/{ /^ struct Estimate{/!p; }' "$root/UnityStore/MobileBuild.swift"
  echo '}'
  sed -n '/^struct StoreError:/,/^}/p' "$root/UnityStore/Store.swift"
  cat <<'SWIFT'

@@ -361,7 +361,7 @@ struct BadgeIcon:View {
  }
 }
 enum StoreTint:Int,CaseIterable {
- case graphite,mint,iris,peach,sky
+ case graphite,mint,iris,peach,sky,rose,lemon,lime,sea,lavender,coral,honey,pistachio,ice,orchid
  var color:Color{
   switch self{
    case .graphite:return Color(red:0.83,green:0.86,blue:0.93)
@@ -369,9 +369,19 @@ enum StoreTint:Int,CaseIterable {
    case .iris:return Color(red:0.81,green:0.74,blue:1)
    case .peach:return Color(red:1,green:0.76,blue:0.62)
    case .sky:return Color(red:0.61,green:0.82,blue:1)
+   case .rose:return Color(red:1,green:0.68,blue:0.81)
+   case .lemon:return Color(red:1,green:0.94,blue:0.49)
+   case .lime:return Color(red:0.77,green:0.97,blue:0.38)
+   case .sea:return Color(red:0.34,green:0.87,blue:0.83)
+   case .lavender:return Color(red:0.65,green:0.68,blue:1)
+   case .coral:return Color(red:1,green:0.57,blue:0.51)
+   case .honey:return Color(red:1,green:0.74,blue:0.29)
+   case .pistachio:return Color(red:0.75,green:0.86,blue:0.59)
+   case .ice:return Color(red:0.68,green:0.94,blue:1)
+   case .orchid:return Color(red:0.96,green:0.59,blue:1)
   }
  }
- var name:String{["Графит","Мята","Сирень","Персик","Небо"][rawValue]}
+ var name:String{["Графит","Мята","Сирень","Персик","Небо","Роза","Лимон","Лайм","Бирюза","Лаванда","Коралл","Мёд","Фисташка","Лёд","Орхидея"][rawValue]}
 }
 private struct TintKey:EnvironmentKey{static let defaultValue=StoreTint.graphite.color}
 extension EnvironmentValues{
@@ -418,7 +428,7 @@ struct StoreTabBar:View{
 }
 
 enum StoreUpdate {
- static let installed=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.1.4"
+ static let installed=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.1.5"
  static func newer(_ entry:DataMap,than current:String)->StableIPA?{
   guard let item=StableIPA.published(entry,product:"UnityStore",repository:"https://github.com/mendeveloperr/UnityStore"),
         item.id.compare(current,options:.numeric) == .orderedDescending else{return nil}
@@ -445,10 +455,13 @@ struct Home:View {
  @State private var dismissed=""
  @Environment(\.openURL) private var openURL
  @AppStorage("store.accent") private var tintID=0
+ @AppStorage("store.color.hue") private var hue=205.0
+ @AppStorage("store.color.saturation") private var saturation=46.0
+ @AppStorage("store.color.brightness") private var brightness=100.0
  @State private var notes=false
  @State private var publishOpen=false
  @State private var keyboard=false
- private var graphite:Color{(StoreTint(rawValue:tintID) ?? .graphite).color}
+ private var graphite:Color{tintID == -1 ? PaletteValue(hue,saturation,brightness).color : (StoreTint(rawValue:tintID) ?? .graphite).color}
  private var motion:Animation{StoreMotion.navigation(reduced)}
  var body:some View{
   ScrollViewReader{proxy in
@@ -457,7 +470,7 @@ struct Home:View {
     catalog(proxy).opacity(tab == .home ? 1:0)
      .allowsHitTesting(tab == .home).accessibilityHidden(tab != .home)
     if tab == .settings{
-     AccountPage(m:m,tintID:$tintID).transition(StoreMotion.page(reduced,leading:false))
+     AccountPage(m:m,tintID:$tintID,hue:$hue,saturation:$saturation,brightness:$brightness).transition(StoreMotion.page(reduced,leading:false))
     }
    }
    .safeAreaInset(edge:.bottom,spacing:0){
@@ -538,7 +551,7 @@ struct Home:View {
    VStack(alignment:.leading,spacing:9){
     HStack(spacing:6){
      Circle().fill(ink).frame(width:7,height:7)
-     Text("Стабильная версия").roundType(13).lineLimit(1).minimumScaleFactor(0.75)
+     Text("Последняя версия").roundType(13).lineLimit(1).minimumScaleFactor(0.75)
     }
     Text("UnityTok").roundType(37,.heavy).lineLimit(1).minimumScaleFactor(0.7)
     HStack(spacing:9){
@@ -585,13 +598,21 @@ struct Home:View {
 
 }
 struct AccountPage:View{
+ private var storeSource:URL{
+  let root=URL(string:"https://github.com/mendeveloperr/UnityStore")!
+  guard let sha=Bundle.main.object(forInfoDictionaryKey:"StoreSourceCommit") as? String,
+        sha.range(of:"^[0-9a-f]{40}$",options:.regularExpression) != nil else{return root}
+  return root.appendingPathComponent("tree").appendingPathComponent(sha).appendingPathComponent("UnityStore")
+ }
  @ObservedObject var m:Model
  @Binding var tintID:Int
  @Environment(\.storeAccent) private var accent
  @Environment(\.accessibilityReduceMotion) private var reduced
  @FocusState private var entering:Bool
  @State private var confirmLogout=false
- private var selected:StoreTint{StoreTint(rawValue:tintID) ?? .graphite}
+ @Binding var hue:Double
+ @Binding var saturation:Double
+ @Binding var brightness:Double
  var body:some View{
   ScrollView{
    VStack(alignment:.leading,spacing:18){
@@ -619,29 +640,10 @@ struct AccountPage:View{
       }
      }
     }.card().arrive(0)
-    VStack(alignment:.leading,spacing:15){
-     HStack{
-      Text("Акцент").roundType(20,.heavy)
-      Spacer()
-      Text(selected.name).roundType(14).foregroundColor(accent)
-     }
-     HStack(spacing:2){
-      ForEach(StoreTint.allCases,id:\.rawValue){choice in
-       Button{
-        withAnimation(reduced ? nil:StoreMotion.snap){tintID=choice.rawValue}
-       }label:{
-        ZStack{
-         if choice==selected{
-          Flower().fill(choice.color).rotationEffect(.degrees(9))
-          Image(systemName:"checkmark").roundType(17,.heavy).foregroundColor(ink)
-         }else{Circle().fill(choice.color).padding(5)}
-        }.frame(width:44,height:44).frame(maxWidth:.infinity)
-       }.accessibilityLabel(choice.name).accessibilityAddTraits(choice==selected ? .isSelected:[])
-      }
-     }
-    }.card().arrive(1)
+    AccentPanel(tintID:$tintID,hue:$hue,saturation:$saturation,brightness:$brightness).card().arrive(1)
     VStack(spacing:4){
      resource("Канал UnityTok","paperplane.fill",tg)
+     resource("Исходный код UnityStore","chevron.left.forwardslash.chevron.right",storeSource)
      resource("Исходный код UnityTok","chevron.left.forwardslash.chevron.right",URL(string:repo+"/tree/main/src")!)
     }.clipShape(RoundedRectangle(cornerRadius:27,style:.continuous)).arrive(2)
     Text("UnityStore "+StoreUpdate.installed+"  ·  mentaldev").roundType(13).foregroundColor(muted).frame(maxWidth:.infinity)
@@ -741,5 +743,34 @@ struct StableIPA:Identifiable{
   guard let assets=entry["assets"] as? [DataMap],let asset=assets.first(where:{$0["name"] as? String==file}),
         let url=asset["browser_download_url"] as? String,url==repository+"/releases/download/"+tag+"/"+file else{return nil}
   return StableIPA(id:version,url:url,digest:asset["digest"] as? String ?? "")
+ }
+}
+
+struct ArchivedVersion:Identifiable {
+ let id:String
+ let url:URL
+ let size:Int64
+ let sha256:String
+ static func releases(_ entries:[DataMap],before latest:String)->[Self]{
+  var seen=Set<String>()
+  return entries.compactMap{entry -> Self? in
+   guard let ipa=StableIPA.published(entry),ipa.id.compare(latest,options:.numeric) == .orderedAscending,
+         let url=URL(string:ipa.url),ipa.digest.range(of:"^sha256:[0-9a-f]{64}$",options:.regularExpression) != nil,
+         let assets=entry["assets"] as? [DataMap],
+         let item=assets.first(where:{$0["browser_download_url"] as? String==ipa.url}),
+         let size=item["size"] as? Int64,size>0,size<3_000_000_000,seen.insert(ipa.id).inserted else{return nil}
+   return Self(id:ipa.id,url:url,size:size,sha256:String(ipa.digest.dropFirst(7)))
+  }.sorted{$0.id.compare($1.id,options:.numeric) == .orderedDescending}
+ }
+ static func load(before latest:String)async throws->[Self]{
+  let endpoint=URL(string:"https://api.github.com/repos/mendeveloperr/UnityTok-Source/releases?per_page=100")!
+  var request=URLRequest(url:endpoint,timeoutInterval:20)
+  request.setValue("UnityStore/"+StoreUpdate.installed,forHTTPHeaderField:"User-Agent")
+  let (bytes,response)=try await URLSession.shared.data(for:request)
+  guard (response as? HTTPURLResponse)?.statusCode==200,
+        let entries=try JSONSerialization.jsonObject(with:bytes) as? [DataMap] else{
+   throw StoreError("Не удалось получить предыдущие версии с GitHub.")
+  }
+  return releases(entries,before:latest)
  }
 }

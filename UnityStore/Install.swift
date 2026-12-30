@@ -254,6 +254,11 @@ enum LocalSigner{
  static func sign(_ ipa:URL,_ credentials:Credentials,_ stage:@escaping (String)->Void)throws->PackageInfo{
   let fm=FileManager.default
   let original=try PackageInfo.inspect(ipa)
+  if let free=MobileBuild.capacity(){
+   let archive=try Archive(url:ipa,accessMode:.read)
+   let expanded=archive.reduce(Int64(0)){$0+Int64($1.uncompressedSize)}
+   guard free>=2*expanded+100_000_000 else{throw StoreError("Недостаточно места для распаковки и подписи IPA.")}
+  }
   guard original.bundle==credentials.bundle else{throw StoreError("Профиль не соответствует исходному IPA.")}
   let dir=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try fm.createDirectory(at:dir,withIntermediateDirectories:true)
@@ -309,6 +314,99 @@ struct InstallView:View {
  @State private var operation:UUID?
  @State private var lastPacket=Date.distantPast
  @State private var sent:Double?
+ @State private var versions:[ArchivedVersion]=[]
+ @State private var archive:ArchivedVersion?
+ @State private var archiveError=false
+ @State private var loadingVersions=false
+ @State private var estimate:MobileBuild.Estimate?
+ @State private var estimateError=""
+ @State private var retry=0
+ @State private var expiry:Date?
+ @State private var profileIssue=""
+ @State private var confirmRollback=false
+ @Environment(\.scenePhase) private var phase
+ private var target:String{archive?.id ?? model.version}
+ private func bytes(_ value:Int64)->String{ByteCountFormatter.string(fromByteCount:value,countStyle:.file)}
+ private var versionMenu:some View{
+  VStack(alignment:.leading,spacing:9){
+   Menu{
+    Button{select(nil)}label:{Label(model.version+" · Последняя",systemImage:archive==nil ? "checkmark":"sparkles")}
+    if !versions.isEmpty{
+     Section("Предыдущие версии"){
+      ForEach(versions){item in
+       Button{select(item)}label:{Label(item.id,systemImage:archive?.id==item.id ? "checkmark":"clock.arrow.circlepath")}
+      }
+     }
+    }
+   }label:{
+    HStack(spacing:10){
+     Image(systemName:"clock.arrow.circlepath").foregroundColor(graphite)
+     Text("Версия").roundType(15)
+     Spacer()
+     Text(target.isEmpty ? "…":target).monospacedDigit().foregroundColor(graphite)
+     Image(systemName:"chevron.up.chevron.down").roundType(12)
+    }.padding(.horizontal,15).frame(minHeight:50).background(surface,in:Capsule())
+   }.disabled(model.version.isEmpty)
+   if archiveError{
+    Button("Повторить загрузку списка версий"){retry+=1}.foregroundColor(graphite)
+   }else if loadingVersions{
+    Text("Ищу предыдущие версии…").foregroundColor(muted)
+   }else if archive != nil{
+    Text("Для отката скачается полный IPA. Сохрани копию настроек UnityTok перед установкой.").foregroundColor(muted)
+   }
+  }.roundType(13,.medium)
+ }
+ private func select(_ item:ArchivedVersion?){
+  archive=item;estimate=nil;estimateError="";status="";error=false
+ }
+ private func detail(_ symbol:String,_ title:String,_ value:String,_ warning:Bool=false)->some View{
+  HStack(spacing:8){
+   Image(systemName:symbol).foregroundColor(warning ? .orange:graphite).frame(width:20)
+   Text(title).foregroundColor(muted)
+   Spacer(minLength:4)
+   Text(value).multilineTextAlignment(.trailing).foregroundColor(warning ? .orange:.white)
+  }.roundType(13,.semibold).fixedSize(horizontal:false,vertical:true)
+ }
+ private var preflight:some View{
+  VStack(alignment:.leading,spacing:10){
+   if let expiry{
+    detail("calendar","Профиль до",expiry.formatted(date:.numeric,time:.omitted),expiry.timeIntervalSinceNow<604800)
+   }else{
+    detail("calendar","Профиль",profileIssue.isEmpty ? "Не выбран":"Проверь профиль",!profileIssue.isEmpty)
+    if !profileIssue.isEmpty{Text(profileIssue).foregroundColor(.orange)}
+   }
+   if let e=estimate{
+    detail("arrow.down.circle",e.cached ? "Скачать · база в кэше":"Скачать",bytes(e.download))
+    detail("internaldrive","Нужно ≈ "+bytes(e.required),e.free.map{bytes($0)+" свободно"} ?? "Нет данных",e.enough==false)
+    if let free=e.free,free<e.required{
+     Text("По оценке не хватает "+bytes(e.required-free)+". Освободи место перед установкой.").foregroundColor(.orange)
+    }
+   }else if !estimateError.isEmpty{
+    Text(estimateError).foregroundColor(muted)
+    Button("Проверить ещё раз"){retry+=1}.foregroundColor(graphite)
+   }else if !target.isEmpty{Text("Проверяю размер загрузки и свободное место…").foregroundColor(muted)}
+  }.roundType(13,.medium).padding(14).background(canvas,in:RoundedRectangle(cornerRadius:19))
+ }
+ private func loadVersions()async{
+  let latest=model.version
+  guard !latest.isEmpty else{return}
+  loadingVersions=true;archiveError=false
+  do{
+   let result=try await ArchivedVersion.load(before:latest)
+   guard !Task.isCancelled,latest==model.version else{return}
+   versions=result
+  }catch{if !Task.isCancelled{archiveError=true}}
+  if !Task.isCancelled{loadingVersions=false}
+ }
+ private func refreshEstimate()async{
+  guard !target.isEmpty,!model.installing,phase == .active else{return}
+  estimate=nil;estimateError=""
+  do{
+   let result=try await MobileBuild.estimate(version:target,archive:archive)
+   try Task.checkCancellation()
+   estimate=result
+  }catch{if !Task.isCancelled{estimateError=error.localizedDescription}}
+ }
  private var ready:Bool{key != nil && profile != nil && !model.version.isEmpty}
  private var active:Bool{model.installing || model.busy}
  private var progress:Double?{model.fraction ?? sent}
@@ -326,6 +424,21 @@ struct InstallView:View {
     key=saved.key;profile=saved.profile;password=saved.password;configured=true
    }
   }
+  .onChange(of:model.version){_ in versions=[];select(nil)}
+  .task(id:model.version+"-\(retry)"){await loadVersions()}
+  .task(id:target+"-\(retry)-\(phase == .active)-\(model.installing)"){await refreshEstimate()}
+  .task(id:profile){
+   expiry=nil;profileIssue=""
+   guard let data=profile else{return}
+   do{
+    let date=try await Task.detached{try Credentials.decodeProfile(data)["ExpirationDate"] as? Date}.value
+    if !Task.isCancelled{expiry=date}
+   }catch{if !Task.isCancelled{profileIssue=error.localizedDescription}}
+  }
+  .alert("Установить UnityTok "+target+"?",isPresented:$confirmRollback){
+   Button("Отмена",role:.cancel){}
+   Button("Установить"){if archive != nil{sign()}}
+  }message:{Text("Старая версия может не поддерживать новые настройки. Удалять UnityTok заранее не нужно.")}
   .task(id:transfer){
    guard let id=transfer else{return}
    while !Task.isCancelled && transfer==id{
@@ -353,6 +466,7 @@ struct InstallView:View {
  var certificate:some View{
   VStack(alignment:.leading,spacing:13){
    Text("UnityTok на iPhone").roundType(19,.heavy)
+   versionMenu
    if configured{
     HStack{
      Label("Сертификат сохранён",systemImage:"checkmark.seal.fill").foregroundColor(graphite)
@@ -372,8 +486,9 @@ struct InstallView:View {
       .foregroundColor(muted)
     }
    }
-   Button{sign()}label:{
-    Label("Установить UnityTok",systemImage:"arrow.down.to.line")
+   if !model.installing{preflight}
+   Button{if archive==nil{sign()}else{confirmRollback=true}}label:{
+    Label(archive==nil ? "Установить UnityTok":"Установить UnityTok "+target,systemImage:"arrow.down.to.line")
      .roundType(16).frame(maxWidth:.infinity,minHeight:54)
      .foregroundColor(ink).background(graphite,in:Capsule())
    }.disabled(!ready)
@@ -424,7 +539,7 @@ struct InstallView:View {
   UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
   guard let key,let profile,ready,!active else{return}
   stop();error=false
-  let id=UUID(),version=model.version,secret=password
+  let id=UUID(),version=target,secret=password,chosen=archive
   operation=id;model.installing=true;status="Проверка сертификата и профиля"
   Task{
    do{
@@ -433,7 +548,7 @@ struct InstallView:View {
     }.value
     try SavedSigningMaterial(key:key,profile:profile,password:secret).save()
     configured=true
-    let file=try await MobileBuild.obtain(version:version,stage:{label in
+    let file=try await MobileBuild.obtain(version:version,archive:chosen,stage:{label in
      if operation==id{model.setStage(label)}
     },progress:{done,total in
      if operation==id{model.report(done,total)}

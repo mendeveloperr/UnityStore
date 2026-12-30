@@ -27,6 +27,7 @@ jobs:
           node Tests/mobile-build.mjs
           bash Tests/install-manifest.sh
           bash Tests/navigation.sh
+          bash Tests/options.sh
           bash Tests/sign.sh
           bash Tests/profile.sh
           xcrun swiftc -frontend -parse UnityStore/*.swift
@@ -59,6 +60,7 @@ jobs:
                 - UnityStore/Install.swift
                 - UnityStore/MobileBuild.swift
                 - UnityStore/Store.swift
+                - UnityStore/StoreOptions.swift
               dependencies:
                 - package: OpenSSL
                 - package: Zsign
@@ -86,8 +88,8 @@ jobs:
             done
           done
           python3 - <<'PY'
-          import plistlib
-          p=dict(CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="22",CFBundleShortVersionString="1.1.4",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60","AppIcon40","AppIcon29","AppIcon20"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60","AppIcon40","AppIcon29","AppIcon20"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
+          import plistlib,os
+          p=dict(StoreSourceCommit=os.environ['GITHUB_SHA'],CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="23",CFBundleShortVersionString="1.1.5",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60","AppIcon40","AppIcon29","AppIcon20"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60","AppIcon40","AppIcon29","AppIcon20"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
           plistlib.dump(p,open("Payload/UnityStore.app/Info.plist","wb"))
           PY
           codesign --deep --force -s - "$app"

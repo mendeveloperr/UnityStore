@@ -158,20 +158,46 @@ enum MobileBuild {
    return out
   }catch{try? fm.removeItem(at:out);throw error}
  }
- @MainActor static func obtain(version:String,stage:@escaping(String)->Void,progress:@escaping(Int64,Int64)->Void)async throws->URL{
+ struct Estimate{
+  let download:Int64
+  let cached:Bool
+  let required:Int64
+  let free:Int64?
+  var enough:Bool?{free.map{$0>=required}}
+  init(download:Int64,cached:Bool,compressed:Int64,free:Int64?){
+   self.download=download;self.cached=cached;self.free=free
+   // Budget for the assembled IPA, uncompressed tree and signed IPA.
+   required=download+compressed*6+200_000_000
+  }
+ }
+ static func capacity()->Int64?{
+  try? fm.temporaryDirectory.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+ }
+ static func basePath(_ manifest:MobileBuildManifest)->URL{
+  fm.urls(for:.cachesDirectory,in:.userDomainMask)[0].appendingPathComponent("MobileBase",isDirectory:true).appendingPathComponent(manifest.base.sha256+".ipa")
+ }
+ static func estimate(version:String,archive:ArchivedVersion?)async throws->Estimate{
+  if let archive{
+   return Estimate(download:archive.size,cached:false,compressed:archive.size,free:capacity())
+  }
+  let m=try await loadManifest(version)
+  let path=basePath(m)
+  let cached=(try? verify(path,size:m.base.size,sha256:m.base.sha256)) != nil
+  return Estimate(download:m.patch.size+(cached ? 0:m.base.size),cached:cached,compressed:m.base.size+m.patch.size,free:capacity())
+ }
+ static func loadManifest(_ version:String)async throws->MobileBuildManifest{
   try check(version.range(of:"^[0-9]+\\.[0-9]+\\.[0-9]+$",options:.regularExpression) != nil,"Нет версии UnityTok.")
   let release="https://github.com/mendeveloperr/UnityTok-Source/releases/download/"
   let releasePath=release+"v"+version+"/UnityTok-"+version+"-mobile"
   guard let url=URL(string:releasePath+".json") else{throw StoreError("Нет ссылки на пакет.")}
-  stage("Проверка состава обновления")
   var request=URLRequest(url:url);request.timeoutInterval=30;request.cachePolicy = .reloadIgnoringLocalCacheData
   let (data,response)=try await URLSession.shared.data(for:request)
   try check((response as? HTTPURLResponse)?.statusCode==200 && data.count<=65536,"Для этой версии ещё нет пакета сборки.")
   let manifest=try JSONDecoder().decode(MobileBuildManifest.self,from:data)
   try check(manifest.schema==1 && manifest.version==version && hashOK(manifest.base.sha256) && hashOK(manifest.patch.sha256) && manifest.base.size>0 && manifest.patch.size>0 && manifest.base.size<Int64(maxTotal) && manifest.patch.size<Int64(maxTotal) && manifest.base.url.absoluteString==release+"mobile-base-"+manifest.base.sha256+"/TikTok-base.ipa" && manifest.patch.url.absoluteString==releasePath+".zip","Некорректный пакет официального релиза.")
-  let cache=fm.urls(for:.cachesDirectory,in:.userDomainMask)[0].appendingPathComponent("MobileBase",isDirectory:true)
-  try fm.createDirectory(at:cache,withIntermediateDirectories:true)
-  let base=cache.appendingPathComponent(manifest.base.sha256+".ipa")
+  return manifest
+ }
+ @MainActor static func obtain(version:String,archive:ArchivedVersion?,stage:@escaping(String)->Void,progress:@escaping(Int64,Int64)->Void)async throws->URL{
   func fetch(_ asset:MobileBuildManifest.Asset,_ label:String)async throws->URL{
    stage(label)
    var last:Error=StoreError("Не удалось скачать пакет.")
@@ -186,6 +212,15 @@ enum MobileBuild {
    }
    throw last
   }
+  if let archive{
+   try check(archive.id==version,"Версия изменилась. Выбери её ещё раз.")
+   let asset=MobileBuildManifest.Asset(size:archive.size,sha256:archive.sha256,url:archive.url)
+   return try await fetch(asset,"Загрузка UnityTok "+version)
+  }
+  stage("Проверка состава обновления")
+  let manifest=try await loadManifest(version)
+  let base=basePath(manifest)
+  try fm.createDirectory(at:base.deletingLastPathComponent(),withIntermediateDirectories:true)
   stage("Проверка базовой IPA")
   let cached=(try? await Task.detached{try verify(base,size:manifest.base.size,sha256:manifest.base.sha256)}.value) != nil
   if !cached{

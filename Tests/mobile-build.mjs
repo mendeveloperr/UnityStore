@@ -5,14 +5,14 @@ const install=read("UnityStore/Install.swift","utf8");
 assert.ok(existsSync("UnityStore/MobileBuild.swift"),"on-device build engine is absent");
 const engine=read("UnityStore/MobileBuild.swift","utf8");
 for(const name of ["MobileBuildManifest","func assemble","func verify","SHA256","func safePath","func obtain","WhenUnlockedThisDeviceOnly"]) assert.ok(engine.includes(name),name);
-const catalog=store.slice(store.indexOf("func catalog("),store.indexOf("func latest()"));
-assert.doesNotMatch(catalog,/ReleasePicker\(/,"past releases are visible");
+assert.ok(install.includes("ArchivedVersion.load") && install.includes("archive:chosen"));
+assert.ok(engine.includes("archive.id==version") && engine.includes("verify(file,size:asset.size"));
 const cert=install.slice(install.indexOf("var certificate:some View"),install.indexOf("var progressCard:some View"));
 assert.doesNotMatch(cert,/previousInstall|picker\(\.source|pick = \.ready|imported/,"old IPA still visible");
 assert.match(install,/MobileBuild\.obtain\(/,"signing must use on-device build");
 assert.match(install,/install\(info\)/,"automatic installation must follow signing");
 assert.match(install,/Установить UnityTok/);
-console.log("Mobile-build integration and single current-version install UI OK");
+console.log("Mobile-build integration and verified rollback UI OK");
 
 assert.ok(install.includes('InstallManifest.preflight') && install.includes('try validate(data,bundle:bundle'),'missing preflight validation of iOS manifest');
 assert.ok(install.includes('416 Range Not Satisfiable'),'missing invalid-range response');
