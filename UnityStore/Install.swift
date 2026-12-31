@@ -316,6 +316,12 @@ struct InstallView:View {
  @State private var sent:Double?
  @State private var versions:[ArchivedVersion]=[]
  @State private var archive:ArchivedVersion?
+ @State private var beta:BetaBuild?
+ @State private var betaOwner=""
+ @State private var betaItems:[BetaBuild]=[]
+ @State private var betaProblem=""
+ @State private var loadingBeta=false
+ @State private var catalogRetry=0
  @State private var archiveError=false
  @State private var loadingVersions=false
  @State private var estimate:MobileBuild.Estimate?
@@ -325,12 +331,12 @@ struct InstallView:View {
  @State private var profileIssue=""
  @State private var confirmRollback=false
  @Environment(\.scenePhase) private var phase
- private var target:String{archive?.id ?? model.version}
+ private var target:String{beta?.version ?? archive?.id ?? model.version}
  private func bytes(_ value:Int64)->String{ByteCountFormatter.string(fromByteCount:value,countStyle:.file)}
  private var versionMenu:some View{
   VStack(alignment:.leading,spacing:9){
    Menu{
-    Button{select(nil)}label:{Label(model.version+" · Последняя",systemImage:archive==nil ? "checkmark":"sparkles")}
+    Button{select(nil)}label:{Label(model.version+" · Последняя",systemImage:archive==nil && beta==nil ? "checkmark":"sparkles")}
     if !versions.isEmpty{
      Section("Предыдущие версии"){
       ForEach(versions){item in
@@ -347,7 +353,9 @@ struct InstallView:View {
      Image(systemName:"chevron.up.chevron.down").roundType(12)
     }.padding(.horizontal,15).frame(minHeight:50).background(surface,in:Capsule())
    }.disabled(model.version.isEmpty)
-   if archiveError{
+   if beta != nil{
+    Text("Выбрана бета. Сохрани копию настроек перед установкой.").foregroundColor(graphite)
+   }else if archiveError{
     Button("Повторить загрузку списка версий"){retry+=1}.foregroundColor(graphite)
    }else if loadingVersions{
     Text("Ищу предыдущие версии…").foregroundColor(muted)
@@ -357,7 +365,7 @@ struct InstallView:View {
   }.roundType(13,.medium)
  }
  private func select(_ item:ArchivedVersion?){
-  archive=item;estimate=nil;estimateError="";status="";error=false
+  beta=nil;betaOwner="";archive=item;estimate=nil;estimateError="";status="";error=false
  }
  private func detail(_ symbol:String,_ title:String,_ value:String,_ warning:Bool=false)->some View{
   HStack(spacing:8){
@@ -402,17 +410,78 @@ struct InstallView:View {
   guard !target.isEmpty,!model.installing,phase == .active else{return}
   estimate=nil;estimateError=""
   do{
+   if let beta{
+    estimate=MobileBuild.Estimate(download:beta.size,cached:false,compressed:beta.size,free:MobileBuild.capacity())
+    return
+   }
    let result=try await MobileBuild.estimate(version:target,archive:archive)
    try Task.checkCancellation()
    estimate=result
   }catch{if !Task.isCancelled{estimateError=error.localizedDescription}}
  }
- private var ready:Bool{key != nil && profile != nil && !model.version.isEmpty}
+ private var ready:Bool{key != nil && profile != nil && !target.isEmpty && (beta==nil || (model.beta && model.uid==betaOwner))}
  private var active:Bool{model.installing || model.busy}
  private var progress:Double?{model.fraction ?? sent}
+ private var betaCard:some View {
+  Button{model.betaWindow=true}label:{
+   HStack(spacing:14){
+    Image(systemName:"testtube.2").roundType(23).frame(width:48,height:48).background(graphite,in:Flower()).foregroundColor(ink)
+    VStack(alignment:.leading,spacing:4){
+     Text("Бета-версии UnityTok").roundType(18)
+     Text(beta?.version ?? "Открыть доступные сборки").roundType(14,.medium).foregroundColor(muted)
+    }
+    Spacer()
+    Image(systemName:"chevron.right").foregroundColor(graphite)
+   }.card()
+  }.disabled(active)
+ }
+ private var betaSheet:some View {
+  ScrollView{
+   VStack(alignment:.leading,spacing:16){
+    HStack{
+     Text("Бета-версии").roundType(26,.heavy)
+     Spacer()
+     Button("Готово"){model.betaWindow=false}.foregroundColor(graphite)
+    }
+    Text("Выбери сборку UnityTok. Установка продолжится на главной с твоим сертификатом.").roundType(15,.medium).foregroundColor(muted)
+    if loadingBeta{ProgressView().frame(maxWidth:.infinity)}
+    else if !betaProblem.isEmpty{Text(betaProblem).foregroundColor(muted)}
+    else if betaItems.isEmpty{Text("Пока нет доступных бет.").foregroundColor(muted)}
+    ForEach(betaItems){item in
+     Button{
+      guard model.beta,!active else{return}
+      select(nil);betaOwner=model.uid;beta=item;model.betaWindow=false
+     }label:{
+      HStack{
+       VStack(alignment:.leading,spacing:5){
+        Text("UnityTok "+item.version).roundType(18)
+        Text(bytes(item.size)).roundType(14).foregroundColor(muted)
+       }
+       Spacer()
+       Image(systemName:beta==item ? "checkmark.circle.fill":"arrow.down.circle.fill").roundType(26).foregroundColor(graphite)
+      }.card(surface)
+     }
+    }
+    Button("Обновить список"){catalogRetry+=1}.disabled(loadingBeta).foregroundColor(graphite)
+   }.padding(20)
+  }.background(canvas.ignoresSafeArea()).foregroundColor(.white).buttonStyle(ElasticButton())
+   .presentationDetents([.medium,.large]).presentationDragIndicator(.visible)
+   .task(id:catalogRetry){
+    let owner=model.uid
+    guard model.beta,!owner.isEmpty else{return}
+    loadingBeta=true;betaItems=[];betaProblem=""
+    defer{loadingBeta=false}
+    do{
+     let response=try await model.call("betas")
+     guard !Task.isCancelled,owner==model.uid,model.beta else{return}
+     betaItems=(response["items"] as? [DataMap] ?? []).compactMap{BetaBuild($0)}
+    }catch{if !Task.isCancelled{betaProblem=error.localizedDescription}}
+   }
+ }
  var body:some View {
   VStack(alignment:.leading,spacing:12){
    Text("Установка").roundType(22,.heavy).padding(.leading,4)
+   if model.beta{betaCard}
    certificate.roundType(15,.medium).card().disabled(active)
    if !status.isEmpty || !model.status.isEmpty || model.installing{
     progressCard.id("transfer")
@@ -424,7 +493,10 @@ struct InstallView:View {
     key=saved.key;profile=saved.profile;password=saved.password;configured=true
    }
   }
-  .onChange(of:model.version){_ in versions=[];select(nil)}
+  .sheet(isPresented:$model.betaWindow){betaSheet}
+  .onChange(of:model.uid){_ in betaItems=[];if beta != nil{select(nil)}}
+  .onChange(of:model.beta){canTest in if !canTest{betaItems=[];if beta != nil{select(nil)}}}
+  .onChange(of:model.version){_ in versions=[];if beta==nil{select(nil)}}
   .task(id:model.version+"-\(retry)"){await loadVersions()}
   .task(id:target+"-\(retry)-\(phase == .active)-\(model.installing)"){await refreshEstimate()}
   .task(id:profile){
@@ -437,8 +509,8 @@ struct InstallView:View {
   }
   .alert("Установить UnityTok "+target+"?",isPresented:$confirmRollback){
    Button("Отмена",role:.cancel){}
-   Button("Установить"){if archive != nil{sign()}}
-  }message:{Text("Старая версия может не поддерживать новые настройки. Удалять UnityTok заранее не нужно.")}
+   Button("Установить"){if archive != nil || beta != nil{sign()}}
+  }message:{Text(beta != nil ? "Это тестовая сборка. Сохрани копию настроек перед установкой." : "Старая версия может не поддерживать новые настройки. Удалять UnityTok заранее не нужно.")}
   .task(id:transfer){
    guard let id=transfer else{return}
    while !Task.isCancelled && transfer==id{
@@ -487,8 +559,8 @@ struct InstallView:View {
     }
    }
    if !model.installing{preflight}
-   Button{if archive==nil{sign()}else{confirmRollback=true}}label:{
-    Label(archive==nil ? "Установить UnityTok":"Установить UnityTok "+target,systemImage:"arrow.down.to.line")
+   Button{if archive==nil && beta==nil{sign()}else{confirmRollback=true}}label:{
+    Label(archive==nil && beta==nil ? "Установить UnityTok":"Установить UnityTok "+target,systemImage:"arrow.down.to.line")
      .roundType(16).frame(maxWidth:.infinity,minHeight:54)
      .foregroundColor(ink).background(graphite,in:Capsule())
    }.disabled(!ready)
@@ -501,6 +573,17 @@ struct InstallView:View {
     Text(model.status.isEmpty ? status:model.status).roundType(15).fixedSize(horizontal:false,vertical:true)
     Spacer(minLength:0)
     if let value=progress{Text(value,format:.percent.precision(.fractionLength(0))).monospacedDigit().roundType(15)}
+   }
+   if operation != nil || transfer != nil{
+    HStack(spacing:5){
+     ForEach(0..<4,id:\.self){i in
+      VStack(spacing:7){
+       Capsule().fill(i<=model.transferStep ? graphite:muted.opacity(0.28)).frame(height:5)
+       Text(["Проверка","Загрузка","Подпись","Установка"][i]).roundType(12,.semibold).lineLimit(1).minimumScaleFactor(0.65)
+        .foregroundColor(i==model.transferStep ? graphite:muted)
+      }.frame(maxWidth:.infinity)
+     }
+    }.animation(.easeInOut(duration:0.25),value:model.transferStep)
    }
    if model.installing || transfer != nil || progress != nil{StoreWave(value:progress)}
    if !model.amount.isEmpty{Text(model.amount).roundType(14).foregroundColor(muted)}
@@ -539,8 +622,8 @@ struct InstallView:View {
   UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
   guard let key,let profile,ready,!active else{return}
   stop();error=false
-  let id=UUID(),version=target,secret=password,chosen=archive
-  operation=id;model.installing=true;status="Проверка сертификата и профиля"
+  let id=UUID(),version=target,secret=password,selected=archive,preview=beta,owner=betaOwner
+  operation=id;model.installing=true;status="Проверка сертификата и профиля";model.setStep(0,status)
   Task{
    do{
     let pair=try await Task.detached(priority:.userInitiated){
@@ -548,19 +631,26 @@ struct InstallView:View {
     }.value
     try SavedSigningMaterial(key:key,profile:profile,password:secret).save()
     configured=true
+    var chosen=selected
+    if let preview{
+     model.setStep(0,"Проверка доступа к бете")
+     chosen=try await model.betaAsset(preview,owner:owner)
+    }
+    model.setStep(1,"Проверка пакета")
     let file=try await MobileBuild.obtain(version:version,archive:chosen,stage:{label in
-     if operation==id{model.setStage(label)}
+     if operation==id{model.setStep(label.hasPrefix("Сборка") ? 2:1,label)}
     },progress:{done,total in
      if operation==id{model.report(done,total)}
     })
     defer{try? FileManager.default.removeItem(at:file)}
-    model.setStage("Подготовка подписи")
+    guard preview==nil || (model.beta && owner==model.uid) else{throw StoreError("Сменился аккаунт или закрыт доступ к бете.")}
+    model.setStep(2,"Подготовка подписи")
     let info=try await Task.detached(priority:.userInitiated){
      try LocalSigner.sign(file,pair){message in
       DispatchQueue.main.async{if operation==id{model.setStage(message)}}
      }
     }.value
-    operation=nil;model.setStage("")
+    operation=nil;model.setStep(3,"")
     install(info)
    }catch{fail(error.localizedDescription)}
   }

@@ -24,6 +24,7 @@ jobs:
       - run: |
           set -e
           node Tests/store.mjs
+          node Tests/beta.mjs
           node Tests/mobile-build.mjs
           bash Tests/install-manifest.sh
           bash Tests/navigation.sh
@@ -89,7 +90,7 @@ jobs:
           done
           python3 - <<'PY'
           import plistlib,os
-          p=dict(StoreSourceCommit=os.environ['GITHUB_SHA'],CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="23",CFBundleShortVersionString="1.1.5",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60","AppIcon40","AppIcon29","AppIcon20"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60","AppIcon40","AppIcon29","AppIcon20"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
+          p=dict(StoreSourceCommit=os.environ['GITHUB_SHA'],CFBundleName="UnityStore",CFBundleIdentifier="app.unitytok.store",CFBundleExecutable="UnityStore",CFBundlePackageType="APPL",CFBundleVersion="24",CFBundleShortVersionString="1.1.6",MinimumOSVersion="16.0",UIDeviceFamily=[1],LSRequiresIPhoneOS=True,UILaunchScreen={},CFBundleSupportedPlatforms=["iPhoneOS"],CFBundleIconFiles=["AppIcon60","AppIcon40","AppIcon29","AppIcon20"],CFBundleIcons={"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60","AppIcon40","AppIcon29","AppIcon20"]}},CFBundleURLTypes=[{"CFBundleURLSchemes":["unitystore"]}])
           plistlib.dump(p,open("Payload/UnityStore.app/Info.plist","wb"))
           PY
           codesign --deep --force -s - "$app"

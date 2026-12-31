@@ -199,13 +199,14 @@ enum MobileBuild {
  }
  @MainActor static func obtain(version:String,archive:ArchivedVersion?,stage:@escaping(String)->Void,progress:@escaping(Int64,Int64)->Void)async throws->URL{
   func fetch(_ asset:MobileBuildManifest.Asset,_ label:String)async throws->URL{
-   stage(label)
    var last:Error=StoreError("Не удалось скачать пакет.")
    for attempt in 0..<2{
     try Task.checkCancellation()
     do{
+     stage(attempt==0 ? label : "Повторная загрузка · "+label)
      let gauge=DownloadGauge{done,total in DispatchQueue.main.async{progress(done,total)}}
      let file=try await gauge.fetch(asset.url,parallel:attempt==0)
+     stage("Проверка целостности файла")
      do{try await Task.detached{try verify(file,size:asset.size,sha256:asset.sha256)}.value;return file}
      catch{try? fm.removeItem(at:file);throw error}
     }catch{last=error}

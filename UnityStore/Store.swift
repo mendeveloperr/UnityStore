@@ -58,6 +58,7 @@ final class DownloadGauge:NSObject,URLSessionDataDelegate,@unchecked Sendable{
    config.timeoutIntervalForRequest=60
    config.timeoutIntervalForResource=3600
    config.urlCache=nil
+   config.httpMaximumConnectionsPerHost=5
    let session=URLSession(configuration:config,delegate:self,delegateQueue:nil)
    start(session,url,Part(start:0,end:parallel ? min(block,4194304):-1))
   }
@@ -107,6 +108,16 @@ final class DownloadGauge:NSObject,URLSessionDataDelegate,@unchecked Sendable{
   }
   part.accepted=true;parts[id]=part
   completionHandler(.allow)
+  // The first validated Content-Range is enough to start the other lanes.
+  schedule(session)
+ }
+ private func schedule(_ session:URLSession){
+  guard let asset,result != nil else{return}
+  let lanes=total>64*1024*1024 ? 5:3
+  while next<total && parts.count<lanes{
+   let end=min(next+block,total)
+   start(session,asset,Part(start:next,end:end));next=end
+  }
  }
  func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive data:Data){
   let id=dataTask.taskIdentifier
@@ -119,7 +130,7 @@ final class DownloadGauge:NSObject,URLSessionDataDelegate,@unchecked Sendable{
    try output.write(contentsOf:data)
   }catch{fail(session,error);return}
   part.written+=Int64(data.count);parts[id]=part;received+=Int64(data.count)
-  if received-last>=524288{last=received;notify(received,total)}
+  if received-last>=1048576{last=received;notify(received,total)}
  }
  func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError error:Error?){
   guard let continuation=result,let part=parts.removeValue(forKey:task.taskIdentifier) else{return}
@@ -129,12 +140,7 @@ final class DownloadGauge:NSObject,URLSessionDataDelegate,@unchecked Sendable{
    }else{fail(session,error ?? StoreError("Загрузка прервана."))}
    return
   }
-  if let asset{
-   while next<total && parts.count<3{
-    let end=min(next+block,total)
-    start(session,asset,Part(start:next,end:end));next=end
-   }
-  }
+  schedule(session)
   guard parts.isEmpty else{return}
   guard received>1024,total<0 || received==total else{fail(session,StoreError("Файл неполный."));return}
   do{try output?.close()}catch{fail(session,error);return}
@@ -177,6 +183,7 @@ enum OneTimeCode {
   if let last=fraction,let value,value<last+0.002 && value<1{return}
   fraction=value
   amount=ByteCountFormatter.string(fromByteCount:current,countStyle:.file)
+  if total>0{amount+=" из "+ByteCountFormatter.string(fromByteCount:total,countStyle:.file)}
  }
  @Published var code=""
  @Published var build=""
@@ -187,6 +194,22 @@ enum OneTimeCode {
  private var accountGeneration=0
  private var restoring=false
  @Published var admin=false
+ @Published var beta=false
+ @Published var betaWindow=false
+ @Published var transferStep=0
+ func setStep(_ index:Int,_ label:String){
+  transferStep=index
+  setStage(label)
+ }
+ func betaAsset(_ item:BetaBuild,owner:String) async throws->ArchivedVersion{
+  guard beta,uid==owner,!owner.isEmpty else{throw StoreError("Заново открой список бет.")}
+  let data=try await call("beta-download",["id":item.id])
+  guard beta,uid==owner,let authorized=BetaBuild(data),authorized==item,
+        let raw=data["url"] as? String,let url=URL(string:raw),
+        url.scheme=="https",url.host=="release-assets.githubusercontent.com",url.user==nil,url.password==nil
+        else{throw StoreError("Сборка изменилась. Выбери её ещё раз.")}
+  return ArchivedVersion(id:item.version,url:url,size:item.size,sha256:item.sha256)
+ }
  @Published var busy=false
  func call(_ route:String,_ body:DataMap=[:])async throws->DataMap{
   var r=URLRequest(url:URL(string:host+"/"+route)!)
@@ -202,7 +225,12 @@ enum OneTimeCode {
   if route != "latest",generation != accountGeneration{throw CancellationError()}
   let c=(response as? HTTPURLResponse)?.statusCode
   guard c==200,let obj=try JSONSerialization.jsonObject(with:d) as? DataMap else{
+   if c==403 && (route=="betas" || route=="beta-download"){
+    beta=false;betaWindow=false
+    throw StoreError("Доступ к бетам закрыт.")
+   }
    if (c==401 || c==403) && route != "login" && route != "latest"{logout()}
+   if let result=try? JSONSerialization.jsonObject(with:d) as? DataMap,let reason=result["reason"] as? String{throw StoreError(reason)}
    throw StoreError(c==403 ? "Доступ ограничен." : c==401 ? "Введи новый код из бота." : "Ошибка запроса. Проверь данные и подключение.")
   }
   return obj
@@ -257,12 +285,15 @@ enum OneTimeCode {
    code=""
   }
   if uid != id{displayName="";username="";profileDate = .distantPast}
+  if uid != id{betaWindow=false}
   accountError="";uid=id;admin=d["admin"] as? Bool == true
+  beta=d["beta"] as? Bool == true
+  if !beta{betaWindow=false}
   Task{await profile(force:login)}
  }
  func logout(){
   accountGeneration+=1;signingIn=false;accountError=""
-  Session.save("");uid="";admin=false;displayName="";username="";profileDate = .distantPast;code=""
+  Session.save("");uid="";admin=false;beta=false;betaWindow=false;displayName="";username="";profileDate = .distantPast;code=""
  }
 }
 
@@ -428,7 +459,7 @@ struct StoreTabBar:View{
 }
 
 enum StoreUpdate {
- static let installed=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.1.5"
+ static let installed=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.1.6"
  static func newer(_ entry:DataMap,than current:String)->StableIPA?{
   guard let item=StableIPA.published(entry,product:"UnityStore",repository:"https://github.com/mendeveloperr/UnityStore"),
         item.id.compare(current,options:.numeric) == .orderedDescending else{return nil}
@@ -490,12 +521,13 @@ struct Home:View {
   .alert("UnityStore",isPresented:Binding(get:{tab == .home && !m.error.isEmpty},set:{if !$0{m.error=""}})){
    Button("ОК"){m.error=""}
   }message:{Text(m.error)}
-  .alert("Новая версия UnityStore",isPresented:Binding(
-   get:{update != nil && update?.id != dismissed && phase == .active && !m.installing && !m.busy && m.error.isEmpty && !keyboard},
-   set:{if !$0,let update{dismissed=update.id}}),presenting:update){item in
-    Button("Скачать IPA"){if let link=URL(string:item.url){openURL(link)}}
-    Button("Позже",role:.cancel){}
-  }message:{item in Text("Доступна UnityStore "+item.id+". Сейчас установлена "+StoreUpdate.installed+". Скачай IPA и установи его привычным способом.")}
+  .overlay{
+   if let item=update,item.id != dismissed,phase == .active,!m.installing,!m.busy,m.error.isEmpty,!keyboard,!m.betaWindow{
+    updateDialog(item)
+   }
+  }
+  .animation(motion,value:update?.id)
+  .animation(motion,value:dismissed)
   .task(id:phase == .active){
    guard phase == .active,Date().timeIntervalSince(lastCheck)>900 else{return}
    do{
@@ -537,15 +569,18 @@ struct Home:View {
       .padding(.horizontal,18).padding(.vertical,15).background(graphite.opacity(0.14),in:RoundedRectangle(cornerRadius:11))
     }.clipShape(RoundedRectangle(cornerRadius:32,style:.continuous)).arrive(1)
     InstallView(model:m).arrive(2)
-    if m.admin{publisher.disabled(m.installing)}
+    if m.admin{
+     TesterManagement(model:m).id(m.uid).disabled(m.installing)
+     publisher.disabled(m.installing)
+    }
    }.padding(.horizontal,16).padding(.vertical,12).frame(maxWidth:560).frame(maxWidth:.infinity)
   }.scrollDismissesKeyboard(.interactively)
    .onChange(of:m.installing){busy in
     if busy{withAnimation(motion){proxy.scrollTo("transfer",anchor:.center)}}
    }
-   .refreshable{if !m.busy && !m.installing{do{try await m.refresh()}catch{m.error=error.localizedDescription}}}
+   .refreshable{if !m.busy && !m.installing{do{await m.restoreAccount();try await m.refresh()}catch{m.error=error.localizedDescription}}}
  }
- func latest(){m.run{try await m.refresh()}}
+ func latest(){m.run{await m.restoreAccount();try await m.refresh()}}
  var hero:some View{
   HStack(spacing:10){
    VStack(alignment:.leading,spacing:9){
@@ -571,6 +606,32 @@ struct Home:View {
   }.foregroundColor(ink).padding(.vertical,20).padding(.horizontal,20)
    .background(alignment:.trailing){Flower().fill(.white.opacity(0.27)).frame(width:238,height:238).offset(x:62,y:-11)}
    .background(graphite).clipShape(RoundedRectangle(cornerRadius:12,style:.continuous))
+ }
+ private func updateDialog(_ item:StableIPA)->some View{
+    ZStack{
+     Color.black.opacity(0.64).ignoresSafeArea().onTapGesture{dismissed=item.id}
+     VStack(alignment:.leading,spacing:16){
+      HStack{
+       ZStack{
+        Flower().fill(graphite)
+        Image(systemName:"arrow.down.to.line").roundType(27,.heavy).foregroundColor(ink)
+       }.frame(width:68,height:68)
+       Spacer()
+       Text("UnityStore").roundType(15).foregroundColor(graphite)
+      }
+      Text("Доступно обновление").roundType(27,.heavy).fixedSize(horizontal:false,vertical:true)
+      Text(StoreUpdate.installed+"  →  "+item.id).roundType(21).foregroundColor(graphite)
+      Text("Открой UnityBot, скачай новый IPA и установи его поверх текущей версии.").roundType(16,.medium).foregroundColor(muted).fixedSize(horizontal:false,vertical:true)
+      Button{
+       dismissed=item.id
+       openURL(URL(string:"https://t.me/unitytokbot?start=store")!)
+      }label:{
+       Label("Обновить через бота",systemImage:"paperplane.fill").roundType(17).frame(maxWidth:.infinity,minHeight:56).foregroundColor(ink).background(graphite,in:Capsule())
+      }
+      Button{dismissed=item.id}label:{Text("Позже").roundType(16).frame(maxWidth:.infinity,minHeight:46).foregroundColor(.white).background(surface,in:Capsule())}
+     }.padding(24).background(panel,in:RoundedRectangle(cornerRadius:36,style:.continuous))
+      .frame(maxWidth:430).padding(20).buttonStyle(ElasticButton()).foregroundColor(.white)
+    }.transition(reduced ? .opacity : .scale(scale:0.91).combined(with:.opacity))
  }
  var publisher:some View{
   DisclosureGroup(isExpanded:$publishOpen.animation(motion)){
@@ -772,5 +833,54 @@ struct ArchivedVersion:Identifiable {
    throw StoreError("Не удалось получить предыдущие версии с GitHub.")
   }
   return releases(entries,before:latest)
+ }
+}
+
+struct BetaBuild:Identifiable,Equatable {
+ let id:String
+ let version:String
+ let size:Int64
+ let sha256:String
+ init?(_ data:DataMap){
+  guard let id=data["id"] as? String,id.range(of:"^[0-9]{1,16}$",options:.regularExpression) != nil,
+        let version=data["version"] as? String,version.range(of:"^[0-9]+[.][0-9]+[.][0-9]+ beta [0-9]+( fix)?$",options:.regularExpression) != nil,
+        let size=data["size"] as? Int64,size>1024,size<3000000000,
+        let sha=data["sha256"] as? String,sha.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil else{return nil}
+  self.id=id;self.version=version;self.size=size;sha256=sha
+ }
+}
+
+struct TesterManagement:View {
+ @ObservedObject var model:Model
+ @State private var ids:[String]=[]
+ @State private var entry=""
+ @State private var expanded=false
+ @State private var pending=false
+ @State private var message=""
+ var body:some View {
+  DisclosureGroup(isExpanded:$expanded){
+   VStack(alignment:.leading,spacing:12){
+    Text("Управление по Telegram ID. Изменения действуют и в UnityBot.").roundType(14,.medium).foregroundColor(muted)
+    HStack{
+     TextField("Telegram ID",text:$entry).keyboardType(.numberPad).padding(14).background(surface,in:Capsule())
+     Button("Добавить"){Task{await edit("add",entry)}}.disabled(entry.isEmpty)
+    }
+    ForEach(ids,id:\.self){id in
+     HStack{Text(id).monospacedDigit();Spacer();Button("Убрать",role:.destructive){Task{await edit("remove",id)}}}
+    }
+    if pending{ProgressView()}
+    if !message.isEmpty{Text(message).roundType(14,.medium)}
+   }.padding(.top,16).disabled(pending)
+  }label:{Label("Бета-тестеры",systemImage:"person.2.fill").roundType(17)}
+  .card().task(id:expanded){if expanded{await edit("list","")}}
+ }
+ @MainActor private func edit(_ action:String,_ id:String)async{
+  guard !pending,model.admin else{return}
+  pending=true;message=""
+  defer{pending=false}
+  do{
+   let response=try await model.call("testers",["action":action,"id":id])
+   if let result=response["ids"] as? [String]{ids=result;entry="";message=result.isEmpty ? "Доступ есть только у администратора.":""}
+  }catch{message=error.localizedDescription}
  }
 }
